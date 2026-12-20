@@ -19,11 +19,14 @@ class VALCoreService : Service() {
 
     companion object {
         const val ACTION_SAFE_FREEZE = "com.val.liveshell.ACTION_SAFE_FREEZE"
+        const val ACTION_ENABLE_PROJECTION = "com.val.liveshell.ACTION_ENABLE_PROJECTION"
         const val CHANNEL_ID = "val_os_core_channel"
         @Volatile
         var isRunning: Boolean = false
         @Volatile
         var onFreezeCallback: (() -> Unit)? = null
+        @Volatile
+        var onProjectionReady: (() -> Unit)? = null
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -34,16 +37,23 @@ class VALCoreService : Service() {
         super.onCreate()
         isRunning = true
         createChannel()
-        startForegroundSafe()
+        startForegroundSafe(enableProjection = false)
         acquireLocks()
         startMeshServer()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_SAFE_FREEZE) {
-            onFreezeCallback?.invoke()
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_SAFE_FREEZE -> {
+                onFreezeCallback?.invoke()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_ENABLE_PROJECTION -> {
+                startForegroundSafe(enableProjection = true)
+                onProjectionReady?.invoke()
+                onProjectionReady = null
+            }
         }
         return START_STICKY
     }
@@ -60,7 +70,7 @@ class VALCoreService : Service() {
         }
     }
 
-    private fun startForegroundSafe() {
+    private fun startForegroundSafe(enableProjection: Boolean) {
         val freezeIntent = Intent(this, VALCoreService::class.java).apply {
             action = ACTION_SAFE_FREEZE
         }
@@ -71,20 +81,35 @@ class VALCoreService : Service() {
 
         val notif = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("VAL OS Microkernel v3")
-            .setContentText("Mesh :8001 active | Idle RAM minimal")
+            .setContentText(
+                if (enableProjection) "Mesh :8001 + Screen Vision Active"
+                else "Mesh :8001 active | Idle RAM minimal"
+            )
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .addAction(
-                Notification.Action.Builder(
-                    null, "SAFE_FREEZE", freezePending
-                ).build()
+                Notification.Action.Builder(null, "SAFE_FREEZE", freezePending).build()
             )
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(101, notif)
+        runCatching {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                    val fgsType = if (enableProjection) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    }
+                    startForeground(101, notif, fgsType)
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && enableProjection -> {
+                    startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                }
+                else -> startForeground(101, notif)
+            }
+        }.onFailure {
+            runCatching { startForeground(101, notif) }
         }
     }
 
