@@ -7,9 +7,11 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.OpenableColumns
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -23,15 +25,19 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.zip.ZipInputStream
 
 class MainActivity : AppCompatActivity() {
 
@@ -42,6 +48,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var codeEditor: EditText
     private lateinit var consoleBar: TextView
     private var currentAppliedCode: String = ""
+
+    private val importFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            val fileName = getFileNameFromUri(uri)
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            if (bytes == null || bytes.isEmpty()) {
+                Toast.makeText(this, "File empty or unreadable", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+            val extracted = readHtmlFromBytes(bytes, fileName)
+            if (extracted.isBlank()) {
+                Toast.makeText(this, "No HTML found in $fileName", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+            applyNewCode(extracted, "Imported: $fileName")
+        } catch (e: Exception) {
+            Toast.makeText(this, "Import error: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private fun getStorageDir(): File {
         val hasAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
@@ -74,6 +102,140 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } catch (_: Exception) {}
+    }
+
+    private fun applyNewCode(newCode: String, toastMessage: String) {
+        if (newCode != currentAppliedCode) {
+            saveToHistory(currentAppliedCode)
+        }
+        getLiveFile().writeText(newCode)
+        currentAppliedCode = newCode
+        codeEditor.setText(newCode)
+        renderHtml(newCode)
+        updateStorageStatus()
+        closeDrawer()
+        Toast.makeText(this, toastMessage, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun getFileNameFromUri(uri: Uri): String {
+        var result = "imported_file"
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (cursor.moveToFirst() && nameIdx >= 0) {
+                    result = cursor.getString(nameIdx) ?: result
+                }
+            }
+        } catch (_: Exception) {}
+        return result
+    }
+
+    private fun extractHtmlSmart(input: String): Pair<String, Boolean> {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return Pair("", false)
+
+        val lower = trimmed.lowercase()
+        val htmlEndIdx = lower.lastIndexOf("</html>")
+
+        // 1. Full HTML with DOCTYPE
+        val doctypeIdx = lower.indexOf("<!doctype html")
+        if (doctypeIdx != -1 && htmlEndIdx > doctypeIdx) {
+            val extracted = trimmed.substring(doctypeIdx, htmlEndIdx + 7).trim()
+            return Pair(extracted, extracted.length < trimmed.length)
+        }
+
+        // 2. Full HTML starting with <html
+        val htmlStartIdx = lower.indexOf("<html")
+        if (htmlStartIdx != -1 && htmlEndIdx > htmlStartIdx) {
+            val extracted = trimmed.substring(htmlStartIdx, htmlEndIdx + 7).trim()
+            return Pair(extracted, extracted.length < trimmed.length)
+        }
+
+        // 3. Markdown code fence ```html ... ```
+        val fenceRegex = Regex("```(?:html|htm)?\\s*\\n([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+        val match = fenceRegex.find(trimmed)
+        if (match != null) {
+            val inside = match.groupValues[1].trim()
+            if (inside.isNotEmpty()) {
+                return Pair(inside, true)
+            }
+        }
+
+        return Pair(trimmed, false)
+    }
+
+    private fun readHtmlFromBytes(bytes: ByteArray, fileName: String): String {
+        val isZip = fileName.endsWith(".zip", ignoreCase = true) ||
+            (bytes.size >= 4 &&
+                bytes[0] == 0x50.toByte() &&
+                bytes[1] == 0x4B.toByte() &&
+                bytes[2] == 0x03.toByte() &&
+                bytes[3] == 0x04.toByte())
+
+        if (isZip) {
+            var indexHtml: String? = null
+            var anyHtml: String? = null
+            var anyTxt: String? = null
+            ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        val name = entry.name.lowercase()
+                        if (!name.startsWith("__macosx/") && !name.contains("/.")) {
+                            when {
+                                name.endsWith("index.html") -> {
+                                    indexHtml = zis.readBytes().toString(Charsets.UTF_8)
+                                }
+                                anyHtml == null && (name.endsWith(".html") || name.endsWith(".htm")) -> {
+                                    anyHtml = zis.readBytes().toString(Charsets.UTF_8)
+                                }
+                                anyTxt == null && name.endsWith(".txt") -> {
+                                    anyTxt = zis.readBytes().toString(Charsets.UTF_8)
+                                }
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+            val raw = indexHtml ?: anyHtml ?: anyTxt ?: ""
+            return extractHtmlSmart(raw).first
+        }
+
+        val raw = bytes.toString(Charsets.UTF_8)
+        return extractHtmlSmart(raw).first
+    }
+
+    private fun importLatestFromDownloads() {
+        val hasAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            Environment.isExternalStorageManager()
+        if (!hasAllFiles) {
+            Toast.makeText(this, "Enable ALL FILES permission or use IMPORT", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val allowed = setOf("html", "htm", "zip", "txt")
+            val latestFile = dlDir.listFiles()
+                ?.filter { it.isFile && it.extension.lowercase() in allowed && it.length() > 0L }
+                ?.maxByOrNull { it.lastModified() }
+
+            if (latestFile == null) {
+                Toast.makeText(this, "No .html/.zip/.txt found in Downloads", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val extracted = readHtmlFromBytes(latestFile.readBytes(), latestFile.name)
+            if (extracted.isBlank()) {
+                Toast.makeText(this, "No HTML found inside ${latestFile.name}", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            applyNewCode(extracted, "Loaded: ${latestFile.name}")
+        } catch (e: Exception) {
+            Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun updateStorageStatus() {
@@ -210,26 +372,54 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Top Action Bar
-        val topBar = LinearLayout(this).apply {
+        // Row 1: Title + Quick File Import + Close
+        val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+
+        val title = TextView(this).apply {
+            text = "VAL CODE v3"
+            setTextColor(Color.parseColor("#00FFCC"))
+            textSize = 13f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        headerRow.addView(title)
+
+        headerRow.addView(makeActionBtn("IMPORT", "#1B2E1E", "#69F0AE") {
+            importFileLauncher.launch(arrayOf("*/*"))
+        })
+
+        headerRow.addView(makeActionBtn("LATEST", "#1A2538", "#82B1FF") {
+            importLatestFromDownloads()
+        })
+
+        headerRow.addView(makeActionBtn("X", "#1E2630", "#FFFFFF") {
+            closeDrawer()
+        })
+
+        drawer.addView(headerRow)
+
+        // Row 2: Editor Actions (Scrollable for split-screen / portrait safety)
+        val actionScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
 
-        val title = TextView(this).apply {
-            text = "VAL CODE"
-            setTextColor(Color.parseColor("#00FFCC"))
-            textSize = 13f
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val actionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        topBar.addView(title)
 
-        topBar.addView(makeActionBtn("UNDO", "#2B2410", "#FFD54F") {
+        actionBar.addView(makeActionBtn("UNDO", "#2B2410", "#FFD54F", firstBtn = true) {
             val files = getHistoryDir().listFiles()?.sortedBy { it.name } ?: emptyList()
             if (files.isEmpty()) {
                 Toast.makeText(this, "No previous version to undo", Toast.LENGTH_SHORT).show()
@@ -246,38 +436,33 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        topBar.addView(makeActionBtn("COPY", "#142634", "#80D8FF") {
+        actionBar.addView(makeActionBtn("COPY", "#142634", "#80D8FF") {
             val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cb.setPrimaryClip(ClipData.newPlainText("VAL Code", codeEditor.text.toString()))
             Toast.makeText(this, "Code Copied", Toast.LENGTH_SHORT).show()
         })
 
-        topBar.addView(makeActionBtn("PASTE", "#142634", "#00E5FF") {
+        actionBar.addView(makeActionBtn("PASTE", "#142634", "#00E5FF") {
             val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = cb.primaryClip
             if (clip != null && clip.itemCount > 0) {
-                val pasted = clip.getItemAt(0).coerceToText(this).toString()
-                codeEditor.setText(pasted)
-                Toast.makeText(this, "Pasted from Clipboard", Toast.LENGTH_SHORT).show()
+                val raw = clip.getItemAt(0).coerceToText(this).toString()
+                val (cleaned, wasExtracted) = extractHtmlSmart(raw)
+                codeEditor.setText(cleaned)
+                val msg = if (wasExtracted) "Smart Paste: HTML extracted" else "Pasted from Clipboard"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "Clipboard empty", Toast.LENGTH_SHORT).show()
             }
         })
 
-        topBar.addView(makeActionBtn("APPLY", "#004D40", "#00FFCC") {
-            val newCode = codeEditor.text.toString()
-            if (newCode != currentAppliedCode) {
-                saveToHistory(currentAppliedCode)
-            }
-            getLiveFile().writeText(newCode)
-            currentAppliedCode = newCode
-            renderHtml(newCode)
-            updateStorageStatus()
-            closeDrawer()
-            Toast.makeText(this, "VAL Updated Live", Toast.LENGTH_SHORT).show()
+        actionBar.addView(makeActionBtn("APPLY", "#004D40", "#00FFCC") {
+            val raw = codeEditor.text.toString()
+            val (cleaned, _) = extractHtmlSmart(raw)
+            applyNewCode(cleaned, "VAL Updated Live")
         })
 
-        topBar.addView(makeActionBtn("RESET", "#4A1010", "#FF6E6E") {
+        actionBar.addView(makeActionBtn("RESET", "#4A1010", "#FF6E6E") {
             saveToHistory(currentAppliedCode)
             val safe = defaultStarterHtml()
             getLiveFile().writeText(safe)
@@ -288,18 +473,15 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Safe Mode Restored (Undo available)", Toast.LENGTH_SHORT).show()
         })
 
-        topBar.addView(makeActionBtn("X", "#1E2630", "#FFFFFF") {
-            closeDrawer()
-        })
-
-        drawer.addView(topBar)
+        actionScroll.addView(actionBar)
+        drawer.addView(actionScroll)
 
         // Monospace Code Editor
         codeEditor = EditText(this).apply {
             setBackgroundColor(Color.parseColor("#04070B"))
             setTextColor(Color.parseColor("#D6F8FF"))
             setHintTextColor(Color.parseColor("#557080"))
-            hint = "Paste or edit VAL HTML/CSS/JS code here..."
+            hint = "Paste, edit, or IMPORT (.html / .zip / .txt) VAL code here..."
             textSize = 12f
             typeface = Typeface.MONOSPACE
             gravity = Gravity.TOP or Gravity.START
@@ -332,7 +514,13 @@ class MainActivity : AppCompatActivity() {
         return drawer
     }
 
-    private fun makeActionBtn(label: String, bgHex: String, textHex: String, onClick: () -> Unit): Button {
+    private fun makeActionBtn(
+        label: String,
+        bgHex: String,
+        textHex: String,
+        firstBtn: Boolean = false,
+        onClick: () -> Unit
+    ): Button {
         return Button(this).apply {
             text = label
             setTextColor(Color.parseColor(textHex))
@@ -341,12 +529,14 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            setPadding(dp(9), dp(4), dp(9), dp(4))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             background = makePillBg(bgHex, textHex, 8)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(34)
-            ).apply { marginStart = dp(5) }
+            ).apply {
+                if (!firstBtn) marginStart = dp(6)
+            }
             setOnClickListener { onClick() }
         }
     }
@@ -454,7 +644,7 @@ class MainActivity : AppCompatActivity() {
 </head>
 <body>
   <div class="top">
-    <div class="title">VAL OS // LIVE SHELL v2</div>
+    <div class="title">VAL OS // LIVE SHELL v3</div>
     <div class="stats" id="stats">BOOTING...</div>
   </div>
   <div class="controls">
@@ -462,7 +652,7 @@ class MainActivity : AppCompatActivity() {
     <button class="btn" onclick="VAL.openSettings('storage')">ALL FILES</button>
     <button class="btn" onclick="VAL.openSettings('overlay')">OVERLAY</button>
     <button class="btn" onclick="VAL.openSettings('home')">SET DEFAULT HOME</button>
-    <button class="btn" onclick="VAL.speak('VAL Live Shell Version 2 Online')">TEST VOICE</button>
+    <button class="btn" onclick="VAL.speak('VAL Live Shell Version 3 Online')">TEST VOICE</button>
   </div>
   <div class="grid" id="apps">Loading apps...</div>
 
