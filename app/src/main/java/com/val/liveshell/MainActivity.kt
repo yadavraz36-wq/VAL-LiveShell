@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -28,6 +29,7 @@ import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -51,6 +53,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_SCREEN_CAPTURE = 2001
+        private const val REQ_FILE_CHOOSER = 2002
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -63,6 +66,9 @@ class MainActivity : Activity() {
     private lateinit var voiceEngine: VALVoiceEngine
     private lateinit var radarEngine: VALRadarEngine
     private lateinit var screenVision: VALScreenVision
+    private lateinit var alarmScheduler: VALAlarmScheduler
+    private lateinit var overlayManager: VALOverlayManager
+    private lateinit var sensorEngine: VALSensorEngine
     private lateinit var bridge: VALBridge
 
     private lateinit var drawerLayout: LinearLayout
@@ -71,6 +77,8 @@ class MainActivity : Activity() {
     private lateinit var fabBtn: TextView
 
     private val agentTabs = ConcurrentHashMap<String, WebView>()
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var lastSharedJson: String = "{}"
     private var bootWatchdogRunnable: Runnable? = null
     private var bootPending = false
     private var bootFatalErrors = 0
@@ -81,17 +89,17 @@ class MainActivity : Activity() {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>VAL OS Microkernel v3</title>
+<title>VAL OS Microkernel v3.4</title>
 <style>
   html,body{margin:0;padding:0;width:100%;height:100%;background:#04070d;color:#d6f0ff;font-family:monospace;display:flex;align-items:center;justify-content:center;flex-direction:column;text-align:center;}
   h1{color:#00e5ff;letter-spacing:3px;margin:0 0 10px;}
-  p{opacity:.75;max-width:520px;line-height:1.5;padding:0 16px;}
+  p{opacity:.75;max-width:540px;line-height:1.5;padding:0 16px;}
   .badge{margin-top:16px;padding:10px 16px;border:1px solid #00e5ff55;border-radius:8px;background:#0a1628;font-size:13px;}
 </style>
 </head>
 <body>
-  <h1>VAL OS v3 FINAL</h1>
-  <p>All 11 Microkernel native engines online. Tap <b>&lt;/&gt;</b> at top-right to paste your VAL Brain HTML and hit <b>APPLY</b>.</p>
+  <h1>VAL OS v3.4 LOCKED</h1>
+  <p>All native microkernel engines, static server :8001, overlay, notification brain, alarms, sensors &amp; file picker ready. Tap <b>&lt;/&gt;</b> at top-right to paste your VAL HTML and hit <b>APPLY</b>.</p>
   <div class="badge" id="st">Checking native bridge...</div>
   <script>
     try {
@@ -112,6 +120,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         enableImmersiveFullscreen()
         requestBasicPermissions()
+        captureShareIntent(intent)
 
         brain = LocalBrainManager(this)
         db = VALDatabase(this)
@@ -119,6 +128,12 @@ class MainActivity : Activity() {
         voiceEngine = VALVoiceEngine(this) { ev, payload -> dispatchEvent(ev, payload) }
         radarEngine = VALRadarEngine { ev, payload -> dispatchEvent(ev, payload) }
         screenVision = VALScreenVision(this)
+        alarmScheduler = VALAlarmScheduler(this)
+        overlayManager = VALOverlayManager(this) { ev, payload -> dispatchEvent(ev, payload) }
+        sensorEngine = VALSensorEngine(this) { ev, payload -> dispatchEvent(ev, payload) }
+
+        VALNotificationService.onNotificationEvent = { ev, payload -> dispatchEvent(ev, payload) }
+        VALAlarmReceiver.onAlarmFired = { payload -> dispatchEvent("val:alarm", payload) }
 
         VALCoreService.onFreezeCallback = {
             brain.unloadModel()
@@ -126,6 +141,8 @@ class MainActivity : Activity() {
             voiceEngine.shutdown()
             radarEngine.stopUdpListener()
             screenVision.release()
+            sensorEngine.stopAll()
+            overlayManager.hide()
             mainHandler.post { closeAllAgentTabs() }
             dispatchEvent("val:safe_freeze", """{"status":"frozen"}""")
         }
@@ -174,6 +191,27 @@ class MainActivity : Activity() {
                     runOnUiThread { logConsole(msg) }
                     return true
                 }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    this@MainActivity.filePathCallback?.onReceiveValue(null)
+                    this@MainActivity.filePathCallback = filePathCallback
+                    return try {
+                        val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQ_FILE_CHOOSER)
+                        true
+                    } catch (_: Exception) {
+                        this@MainActivity.filePathCallback = null
+                        false
+                    }
+                }
             }
         }
 
@@ -185,12 +223,17 @@ class MainActivity : Activity() {
             voiceEngine = voiceEngine,
             radarEngine = radarEngine,
             screenVision = screenVision,
+            alarmScheduler = alarmScheduler,
+            overlayManager = overlayManager,
+            sensorEngine = sensorEngine,
             onApplyLiveHtml = { code -> applyLiveHtmlInternal(code) },
             onBootOk = { confirmBootOk() },
             onEvalJs = { js -> evalJs(js) },
+            onDispatchEvent = { ev, payload -> dispatchEvent(ev, payload) },
             onAgentAction = { action, tabId, payload -> handleAgentAction(action, tabId, payload) },
             onRequestScreenCapture = { requestScreenCaptureInternal() },
-            onAuthenticate = { title, subtitle -> authenticateInternal(title, subtitle) }
+            onAuthenticate = { title, subtitle -> authenticateInternal(title, subtitle) },
+            onGetLastShare = { lastSharedJson }
         )
 
         webView.addJavascriptInterface(bridge, "VAL")
@@ -247,6 +290,37 @@ class MainActivity : Activity() {
 
         setContentView(root)
         loadCurrentLiveHtml()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureShareIntent(intent)
+        if (lastSharedJson != "{}") {
+            dispatchEvent("val:share", lastSharedJson)
+        }
+    }
+
+    private fun captureShareIntent(intent: Intent?) {
+        intent ?: return
+        if (intent.action == Intent.ACTION_SEND) {
+            val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT) ?: ""
+            val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+            val obj = JSONObject().apply {
+                put("type", intent.type ?: "text/plain")
+                put("subject", subject)
+                put("text", text)
+                put("uri", streamUri?.toString() ?: "")
+                put("time", System.currentTimeMillis())
+            }
+            lastSharedJson = obj.toString()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -403,7 +477,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ==================== SCREEN VISION (MEDIA PROJECTION) ====================
+    // ==================== SCREEN VISION & FILE PICKER RESULTS ====================
     private fun requestScreenCaptureInternal(): Boolean {
         return try {
             mainHandler.post {
@@ -420,33 +494,42 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_SCREEN_CAPTURE) {
-            if (resultCode == RESULT_OK && data != null) {
-                VALCoreService.onProjectionReady = {
-                    mainHandler.post {
-                        runCatching {
-                            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                            val mp = mpm.getMediaProjection(resultCode, data)
-                            if (mp != null) {
-                                screenVision.attachProjection(mp)
-                                dispatchEvent("val:screen_ready", """{"ready":true}""")
-                            } else {
-                                dispatchEvent("val:screen_ready", """{"ready":false}""")
+        when (requestCode) {
+            REQ_FILE_CHOOSER -> {
+                val cb = filePathCallback
+                filePathCallback = null
+                if (cb == null) return
+                val results = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+                cb.onReceiveValue(results)
+            }
+            REQ_SCREEN_CAPTURE -> {
+                if (resultCode == RESULT_OK && data != null) {
+                    VALCoreService.onProjectionReady = {
+                        mainHandler.post {
+                            runCatching {
+                                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                val mp = mpm.getMediaProjection(resultCode, data)
+                                if (mp != null) {
+                                    screenVision.attachProjection(mp)
+                                    dispatchEvent("val:screen_ready", """{"ready":true}""")
+                                } else {
+                                    dispatchEvent("val:screen_ready", """{"ready":false}""")
+                                }
+                            }.onFailure {
+                                dispatchEvent("val:screen_ready", JSONObject().put("ready", false).put("error", it.message).toString())
                             }
-                        }.onFailure {
-                            dispatchEvent("val:screen_ready", JSONObject().put("ready", false).put("error", it.message).toString())
                         }
                     }
+                    val svcIntent = Intent(this, VALCoreService::class.java).apply {
+                        action = VALCoreService.ACTION_ENABLE_PROJECTION
+                    }
+                    runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent)
+                        else startService(svcIntent)
+                    }
+                } else {
+                    dispatchEvent("val:screen_ready", """{"ready":false,"denied":true}""")
                 }
-                val svcIntent = Intent(this, VALCoreService::class.java).apply {
-                    action = VALCoreService.ACTION_ENABLE_PROJECTION
-                }
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent)
-                    else startService(svcIntent)
-                }
-            } else {
-                dispatchEvent("val:screen_ready", """{"ready":false,"denied":true}""")
             }
         }
     }
@@ -513,6 +596,10 @@ class MainActivity : Activity() {
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
         val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) {
@@ -677,7 +764,7 @@ class MainActivity : Activity() {
             textSize = 11f
             setPadding(14, 10, 14, 10)
             maxLines = 4
-            text = "VAL Microkernel v3 Final Console Ready"
+            text = "VAL Microkernel v3.4 Console Ready"
         }
         container.addView(
             consoleText,
@@ -774,12 +861,15 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelBootWatchdog()
+        runCatching { filePathCallback?.onReceiveValue(null); filePathCallback = null }
         runCatching { closeAllAgentTabs() }
         runCatching { bridge.shutdown() }
         runCatching { wsManager.closeAll() }
         runCatching { voiceEngine.shutdown() }
         runCatching { radarEngine.stopUdpListener() }
         runCatching { screenVision.release() }
+        runCatching { sensorEngine.stopAll() }
+        runCatching { overlayManager.hide() }
         runCatching { brain.unloadModel() }
         runCatching { db.closeAll() }
         super.onDestroy()
