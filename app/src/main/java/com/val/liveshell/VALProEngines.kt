@@ -342,8 +342,9 @@ class VALRadarEngine(private val onEvent: (String, String) -> Unit) {
     }
 }
 
-// ==================== 4. SCREEN VISION & CROP/ZOOM ENGINE ====================
+// ==================== 4. SCREEN VISION & CROP/ZOOM ENGINE (ANDROID 14 SAFE) ====================
 class VALScreenVision(private val context: Context) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -355,6 +356,12 @@ class VALScreenVision(private val context: Context) {
     fun attachProjection(mp: MediaProjection) {
         release()
         projection = mp
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                release()
+            }
+        }, mainHandler)
+
         val dm = context.resources.displayMetrics
         width = dm.widthPixels / 2
         height = dm.heightPixels / 2
@@ -397,11 +404,14 @@ class VALScreenVision(private val context: Context) {
     }
 
     fun release() {
-        runCatching { virtualDisplay?.release() }
-        runCatching { imageReader?.close() }
-        runCatching { projection?.stop() }
+        val vd = virtualDisplay
+        val ir = imageReader
+        val mp = projection
         virtualDisplay = null
         imageReader = null
         projection = null
+        runCatching { vd?.release() }
+        runCatching { ir?.close() }
+        runCatching { mp?.stop() }
     }
 }
