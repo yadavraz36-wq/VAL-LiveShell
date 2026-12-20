@@ -1,84 +1,170 @@
 package com.`val`.liveshell
 
-
+import android.app.ActivityManager
+import android.app.ActivityOptions
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
+import android.graphics.Rect
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
+import android.os.Environment
+import android.os.StatFs
 import android.os.VibrationEffect
 import android.os.Vibrator
-import android.os.VibratorManager
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.webkit.JavascriptInterface
 import android.widget.Toast
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
-class VALBridge(private val context: Context) {
-
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val modulesDir = File(context.filesDir, "val_modules").apply { mkdirs() }
+class VALBridge(
+    private val context: Context,
+    private val brain: LocalBrainManager,
+    private val db: VALDatabase,
+    private val onApplyLiveHtml: (String) -> Boolean,
+    private val onEvalJs: (String) -> Unit
+) {
     private var tts: TextToSpeech? = null
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
 
     init {
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.US
+                tts?.language = Locale("hi", "IN")
             }
         }
     }
 
-    // 1. APPS ENGINE
+    private fun getModulesDir(): File {
+        val dir = if (Environment.isExternalStorageManager()) {
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "VAL_OS/val_modules")
+        } else {
+            File(context.filesDir, "val_modules")
+        }
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    // ==================== 1. SELF-EVOLUTION ====================
+    @JavascriptInterface
+    fun applyLiveHtml(code: String): Boolean {
+        return onApplyLiveHtml(code)
+    }
+
+    // ==================== 2. LOCAL AI ENGINE (llama.cpp) ====================
+    @JavascriptInterface
+    fun listModels(): String = brain.listModels()
+
+    @JavascriptInterface
+    fun getBrainStatus(): String = brain.getBrainStatus()
+
+    @JavascriptInterface
+    fun loadModel(filename: String, ctxSize: Int, threads: Int, autoSleepMin: Int): String {
+        return brain.loadModel(filename, ctxSize, threads, autoSleepMin)
+    }
+
+    @JavascriptInterface
+    fun unloadModel(): String = brain.unloadModel()
+
+    @JavascriptInterface
+    fun downloadModel(url: String, filename: String): String {
+        brain.downloadModel(url, filename) { status ->
+            val safe = status.replace("'", "\\'")
+            onEvalJs("window.dispatchEvent(new CustomEvent('val:model_download',{detail:'$safe'}));")
+        }
+        return "STARTED"
+    }
+
+    // ==================== 3. SQLITE WAL DATABASE ====================
+    @JavascriptInterface
+    fun dbExec(dbName: String, sql: String): String = db.exec(dbName, sql)
+
+    @JavascriptInterface
+    fun dbQuery(dbName: String, sql: String): String = db.query(dbName, sql)
+
+    // ==================== 4. GHOST-HANDS (ACCESSIBILITY) ====================
+    @JavascriptInterface
+    fun isAccessibilityEnabled(): Boolean = VALAccessibilityService.instance != null
+
+    @JavascriptInterface
+    fun tap(x: Float, y: Float): Boolean = VALAccessibilityService.instance?.tap(x, y) ?: false
+
+    @JavascriptInterface
+    fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
+        return VALAccessibilityService.instance?.swipe(x1, y1, x2, y2, durationMs) ?: false
+    }
+
+    @JavascriptInterface
+    fun inputText(text: String): Boolean = VALAccessibilityService.instance?.inputText(text) ?: false
+
+    @JavascriptInterface
+    fun globalNav(action: String): Boolean = VALAccessibilityService.instance?.globalNav(action) ?: false
+
+    @JavascriptInterface
+    fun dumpUiTree(maxNodes: Int): String = VALAccessibilityService.instance?.dumpUiTree(maxNodes) ?: "[]"
+
+    // ==================== 5. APPS & FREEFORM FLOATING LAUNCH ====================
     @JavascriptInterface
     fun getInstalledApps(): String {
         val pm = context.packageManager
-        val intent = Intent(Intent.ACTION_MAIN, null).apply {
-            addCategory(Intent.CATEGORY_LAUNCHER)
-        }
-        val list = pm.queryIntentActivities(intent, 0)
-            .sortedBy { it.loadLabel(pm).toString().lowercase() }
-
+        val intent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(intent, 0)
         val arr = JSONArray()
-        for (info in list) {
+        for (ri in apps) {
             val obj = JSONObject()
-            obj.put("name", info.loadLabel(pm).toString())
-            obj.put("pkg", info.activityInfo.packageName)
+            obj.put("name", ri.loadLabel(pm).toString())
+            obj.put("pkg", ri.activityInfo.packageName)
             arr.put(obj)
         }
         return arr.toString()
     }
 
     @JavascriptInterface
-    fun launchApp(packageName: String): Boolean {
+    fun launchApp(pkg: String): Boolean {
         return try {
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                mainHandler.post { context.startActivity(launchIntent) }
-                true
-            } else false
+            val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            true
         } catch (e: Exception) {
             false
         }
     }
 
-    // 2. STORAGE ENGINE (BGMI-Style Modules)
+    @JavascriptInterface
+    fun launchAppFloating(pkg: String, x: Int, y: Int, width: Int, height: Int): Boolean {
+        return try {
+            val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
+            val opts = ActivityOptions.makeBasic().setLaunchBounds(Rect(x, y, x + width, y + height))
+            context.startActivity(intent, opts.toBundle())
+            true
+        } catch (e: Exception) {
+            launchApp(pkg)
+        }
+    }
+
+    // ==================== 6. MODULE STORAGE ====================
     @JavascriptInterface
     fun saveFile(name: String, content: String): Boolean {
         return try {
-            val safeName = File(name).name
-            File(modulesDir, safeName).writeText(content)
+            val safeName = name.replace(Regex("[^a-zA-Z0-9_.-]"), "_")
+            File(getModulesDir(), safeName).writeText(content)
             true
         } catch (e: Exception) {
             false
@@ -88,9 +174,9 @@ class VALBridge(private val context: Context) {
     @JavascriptInterface
     fun readFile(name: String): String {
         return try {
-            val safeName = File(name).name
-            val file = File(modulesDir, safeName)
-            if (file.exists()) file.readText() else ""
+            val safeName = name.replace(Regex("[^a-zA-Z0-9_.-]"), "_")
+            val f = File(getModulesDir(), safeName)
+            if (f.exists()) f.readText() else ""
         } catch (e: Exception) {
             ""
         }
@@ -99,114 +185,101 @@ class VALBridge(private val context: Context) {
     @JavascriptInterface
     fun listFiles(): String {
         val arr = JSONArray()
-        modulesDir.listFiles()?.forEach { arr.put(it.name) }
+        getModulesDir().listFiles()?.forEach { if (it.isFile) arr.put(it.name) }
         return arr.toString()
     }
 
-    // 3. CORS-FREE HTTP ENGINE (Web Agent & AI APIs)
+    // ==================== 7. CORS-FREE HTTP ====================
     @JavascriptInterface
-    fun httpGet(urlString: String): String {
+    fun httpGet(url: String): String {
         return try {
-            val conn = URL(urlString).openConnection() as HttpURLConnection
-            conn.requestMethod = "GET"
-            conn.connectTimeout = 10000
-            conn.readTimeout = 10000
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android 14; Mobile) VAL-OS/1.0")
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            stream?.bufferedReader()?.use { it.readText() } ?: ""
+            val req = Request.Builder().url(url).get().build()
+            httpClient.newCall(req).execute().use { resp -> resp.body?.string() ?: "" }
         } catch (e: Exception) {
             "ERROR: ${e.message}"
         }
     }
 
     @JavascriptInterface
-    fun httpPost(urlString: String, body: String, headersJson: String): String {
+    fun httpPost(url: String, body: String, headersJson: String): String {
         return try {
-            val conn = URL(urlString).openConnection() as HttpURLConnection
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.connectTimeout = 15000
-            conn.readTimeout = 15000
-            conn.setRequestProperty("Content-Type", "application/json")
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
             if (headersJson.isNotBlank()) {
-                val headers = JSONObject(headersJson)
-                val keys = headers.keys()
+                val obj = JSONObject(headersJson)
+                val keys = obj.keys()
                 while (keys.hasNext()) {
-                    val key = keys.next()
-                    conn.setRequestProperty(key, headers.getString(key))
+                    val k = keys.next()
+                    reqBuilder.addHeader(k, obj.optString(k))
                 }
             }
-            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            stream?.bufferedReader()?.use { it.readText() } ?: ""
+            httpClient.newCall(reqBuilder.build()).execute().use { resp -> resp.body?.string() ?: "" }
         } catch (e: Exception) {
             "ERROR: ${e.message}"
         }
     }
 
-    // 4. DEVICE & PERMISSIONS ENGINE
+    // ==================== 8. TELEMETRY, DEVICE & SETTINGS ====================
     @JavascriptInterface
     fun getBatteryLevel(): Int {
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        return if (level >= 0 && scale > 0) (level * 100) / scale else -1
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
     }
 
     @JavascriptInterface
     fun getDeviceInfo(): String {
-        val obj = JSONObject()
-        obj.put("model", Build.MODEL)
-        obj.put("brand", Build.BRAND)
-        obj.put("android", Build.VERSION.RELEASE)
-        obj.put("sdk", Build.VERSION.SDK_INT)
-        obj.put("battery", getBatteryLevel())
-        return obj.toString()
+        return JSONObject().apply {
+            put("model", Build.MODEL)
+            put("brand", Build.BRAND)
+            put("android", Build.VERSION.RELEASE)
+            put("sdk", Build.VERSION.SDK_INT)
+            put("battery", getBatteryLevel())
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun getSystemStats(): String {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(mi)
+        val stat = StatFs(Environment.getDataDirectory().path)
+        val freeGb = (stat.availableBytes / (1024.0 * 1024.0 * 1024.0))
+        return JSONObject().apply {
+            put("battery", getBatteryLevel())
+            put("freeRamMb", mi.availMem / (1024 * 1024))
+            put("totalRamMb", mi.totalMem / (1024 * 1024))
+            put("freeStorageGb", String.format(Locale.US, "%.1f", freeGb))
+            put("coreService", VALCoreService.isRunning)
+            put("accessibility", VALAccessibilityService.instance != null)
+        }.toString()
     }
 
     @JavascriptInterface
     fun vibrate(ms: Long) {
-        try {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                vm.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-            }
-            vibrator.vibrate(VibrationEffect.createOneShot(ms.coerceIn(10, 1000), VibrationEffect.DEFAULT_AMPLITUDE))
-        } catch (_: Exception) {}
+        runCatching {
+            val v = context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            v.vibrate(VibrationEffect.createOneShot(ms.coerceIn(10, 1000), VibrationEffect.DEFAULT_AMPLITUDE))
+        }
     }
 
     @JavascriptInterface
     fun openSettings(type: String) {
-        mainHandler.post {
-            try {
-                val pkgUri = Uri.parse("package:${context.packageName}")
-                val intent = when (type.lowercase()) {
-                    "app_info" -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
-                    "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkgUri)
-                    "storage" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, pkgUri)
-                    } else {
-                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
-                    }
-                    "write_settings" -> Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, pkgUri)
-                    "usage" -> Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
-                    "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                    "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                    "home" -> Intent(Settings.ACTION_HOME_SETTINGS)
-                    else -> Intent(Settings.ACTION_SETTINGS)
-                }
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
-            } catch (e: Exception) {
-                toast("Cannot open settings: ${e.message}")
-            }
+        val intent = when (type.lowercase()) {
+            "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+            "storage" -> Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}"))
+            "write_settings" -> Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}"))
+            "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            "home" -> Intent(Settings.ACTION_HOME_SETTINGS)
+            "app_info" -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+            else -> Intent(Settings.ACTION_SETTINGS)
         }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(intent) }
     }
 
-    // 5. VOICE & SYSTEM UTILS
+    // ==================== 9. VOICE & UTILS ====================
     @JavascriptInterface
     fun speak(text: String) {
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "val_tts")
@@ -219,22 +292,16 @@ class VALBridge(private val context: Context) {
 
     @JavascriptInterface
     fun toast(msg: String) {
-        mainHandler.post {
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-        }
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
     }
 
     @JavascriptInterface
     fun copyToClipboard(text: String) {
-        mainHandler.post {
-            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cb.setPrimaryClip(ClipData.newPlainText("VAL", text))
-            Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
-        }
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("VAL", text))
     }
 
     fun shutdown() {
-        tts?.stop()
-        tts?.shutdown()
+        runCatching { tts?.stop(); tts?.shutdown() }
     }
 }
