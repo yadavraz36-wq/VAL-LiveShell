@@ -6,11 +6,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Rect
+import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.StatFs
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -25,6 +29,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -32,9 +37,18 @@ class VALBridge(
     private val context: Context,
     private val brain: LocalBrainManager,
     private val db: VALDatabase,
+    private val wsManager: VALWebSocketManager,
+    private val voiceEngine: VALVoiceEngine,
+    private val radarEngine: VALRadarEngine,
+    private val screenVision: VALScreenVision,
     private val onApplyLiveHtml: (String) -> Boolean,
-    private val onEvalJs: (String) -> Unit
+    private val onBootOk: () -> Unit,
+    private val onEvalJs: (String) -> Unit,
+    private val onAgentAction: (String, String, String) -> String,
+    private val onRequestScreenCapture: () -> Boolean,
+    private val onAuthenticate: (String, String) -> Unit
 ) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var tts: TextToSpeech? = null
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -51,7 +65,7 @@ class VALBridge(
     }
 
     private fun getModulesDir(): File {
-        val dir = if (Environment.isExternalStorageManager()) {
+        val dir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
             File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "VAL_OS/val_modules")
         } else {
             File(context.filesDir, "val_modules")
@@ -60,10 +74,20 @@ class VALBridge(
         return dir
     }
 
-    // ==================== 1. SELF-EVOLUTION ====================
+    private fun safeName(name: String): String = name.replace(Regex("[^a-zA-Z0-9_.-]"), "_")
+
+    private fun bytesToSha256(bytes: ByteArray): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        return md.digest(bytes).joinToString("") { "%02x".format(it) }
+    }
+
+    // ==================== 1. SELF-EVOLUTION & BOOT WATCHDOG ====================
     @JavascriptInterface
-    fun applyLiveHtml(code: String): Boolean {
-        return onApplyLiveHtml(code)
+    fun applyLiveHtml(code: String): Boolean = onApplyLiveHtml(code)
+
+    @JavascriptInterface
+    fun notifyBootOk() {
+        onBootOk()
     }
 
     // ==================== 2. LOCAL AI ENGINE (llama.cpp) ====================
@@ -84,8 +108,8 @@ class VALBridge(
     @JavascriptInterface
     fun downloadModel(url: String, filename: String): String {
         brain.downloadModel(url, filename) { status ->
-            val safe = status.replace("'", "\\'")
-            onEvalJs("window.dispatchEvent(new CustomEvent('val:model_download',{detail:'$safe'}));")
+            val q = JSONObject.quote(status)
+            onEvalJs("window.dispatchEvent(new CustomEvent('val:model_download',{detail:$q}));")
         }
         return "STARTED"
     }
@@ -118,7 +142,196 @@ class VALBridge(
     @JavascriptInterface
     fun dumpUiTree(maxNodes: Int): String = VALAccessibilityService.instance?.dumpUiTree(maxNodes) ?: "[]"
 
-    // ==================== 5. APPS & FREEFORM FLOATING LAUNCH ====================
+    // ==================== 5. MULTI-TAB FLOATING WEB AGENT ====================
+    @JavascriptInterface
+    fun agentOpen(tabId: String, url: String): Boolean = onAgentAction("open", tabId, url) == "OK"
+
+    @JavascriptInterface
+    fun agentEvalJs(tabId: String, js: String): String = onAgentAction("eval", tabId, js)
+
+    @JavascriptInterface
+    fun agentShow(tabId: String, x: Int, y: Int, width: Int, height: Int): Boolean {
+        return onAgentAction("show", tabId, "$x,$y,$width,$height") == "OK"
+    }
+
+    @JavascriptInterface
+    fun agentHide(tabId: String): Boolean = onAgentAction("hide", tabId, "") == "OK"
+
+    @JavascriptInterface
+    fun agentClose(tabId: String): Boolean = onAgentAction("close", tabId, "") == "OK"
+
+    @JavascriptInterface
+    fun agentList(): String = onAgentAction("list", "", "")
+
+    // ==================== 6. SCREEN VISION & CROP/ZOOM ====================
+    @JavascriptInterface
+    fun requestScreenCapture(): Boolean = onRequestScreenCapture()
+
+    @JavascriptInterface
+    fun isScreenCaptureReady(): Boolean = screenVision.isReady()
+
+    @JavascriptInterface
+    fun captureScreen(cropX: Float, cropY: Float, cropW: Float, cropH: Float, quality: Int): String {
+        return screenVision.captureBase64(cropX, cropY, cropW, cropH, quality)
+    }
+
+    @JavascriptInterface
+    fun stopScreenCapture(): Boolean {
+        screenVision.release()
+        return true
+    }
+
+    // ==================== 7. NATIVE WEBSOCKET (MARKET STREAMS) ====================
+    @JavascriptInterface
+    fun wsConnect(id: String, url: String): Boolean = wsManager.connect(id, url)
+
+    @JavascriptInterface
+    fun wsSend(id: String, msg: String): Boolean = wsManager.send(id, msg)
+
+    @JavascriptInterface
+    fun wsClose(id: String): Boolean = wsManager.close(id)
+
+    // ==================== 8. PRO VOICE, RMS & 48KHZ WAV ====================
+    @JavascriptInterface
+    fun startListening(lang: String) {
+        voiceEngine.startListening(lang.ifBlank { "hi-IN" })
+    }
+
+    @JavascriptInterface
+    fun stopListening() {
+        voiceEngine.stopListening()
+    }
+
+    @JavascriptInterface
+    fun startWavRecording(filename: String): String = voiceEngine.startWavRecording(filename)
+
+    @JavascriptInterface
+    fun stopWavRecording(): String = voiceEngine.stopWavRecording()
+
+    @JavascriptInterface
+    fun speak(text: String) {
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "val_tts")
+    }
+
+    @JavascriptInterface
+    fun stopSpeaking() {
+        tts?.stop()
+    }
+
+    // ==================== 9. WI-FI LAN & UDP RADAR ====================
+    @JavascriptInterface
+    fun getNetworkIps(): String = radarEngine.getNetworkIps().toString()
+
+    @JavascriptInterface
+    fun scanLanDevices(): String {
+        radarEngine.scanLanDevices()
+        return "STARTED"
+    }
+
+    @JavascriptInterface
+    fun startUdpRadar(port: Int): Boolean = radarEngine.startUdpListener(port)
+
+    @JavascriptInterface
+    fun stopUdpRadar(): Boolean {
+        radarEngine.stopUdpListener()
+        return true
+    }
+
+    // ==================== 10. SECURITY, SYSTEM CONTROL & TERMUX HOOK ====================
+    @JavascriptInterface
+    fun authenticate(title: String, subtitle: String) {
+        onAuthenticate(title.ifBlank { "VAL OS Security" }, subtitle.ifBlank { "Verify identity" })
+    }
+
+    @JavascriptInterface
+    fun getBrightness(): Int {
+        return runCatching {
+            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+        }.getOrDefault(-1)
+    }
+
+    @JavascriptInterface
+    fun setBrightness(level: Int): Boolean {
+        return try {
+            if (!Settings.System.canWrite(context)) return false
+            Settings.System.putInt(
+                context.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+            )
+            Settings.System.putInt(
+                context.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS,
+                level.coerceIn(1, 255)
+            )
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun resolveAudioStream(streamType: String): Int {
+        return when (streamType.lowercase(Locale.US)) {
+            "ring" -> AudioManager.STREAM_RING
+            "alarm" -> AudioManager.STREAM_ALARM
+            "notification", "notif" -> AudioManager.STREAM_NOTIFICATION
+            "call" -> AudioManager.STREAM_VOICE_CALL
+            else -> AudioManager.STREAM_MUSIC
+        }
+    }
+
+    @JavascriptInterface
+    fun getVolume(streamType: String): Int {
+        return runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val stream = resolveAudioStream(streamType)
+            val max = am.getStreamMaxVolume(stream).coerceAtLeast(1)
+            ((am.getStreamVolume(stream) * 100f) / max).toInt()
+        }.getOrDefault(-1)
+    }
+
+    @JavascriptInterface
+    fun setVolume(streamType: String, percent: Int): Boolean {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val stream = resolveAudioStream(streamType)
+            val max = am.getStreamMaxVolume(stream)
+            val target = ((percent.coerceIn(0, 100) / 100f) * max).toInt()
+            am.setStreamVolume(stream, target, 0)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun runTermuxCommand(cmdPath: String, argsJson: String, workDir: String, background: Boolean): String {
+        return try {
+            val intent = Intent("com.termux.RUN_COMMAND").apply {
+                setClassName("com.termux", "com.termux.app.RunCommandService")
+                putExtra("com.termux.RUN_COMMAND_PATH", cmdPath)
+                if (argsJson.isNotBlank()) {
+                    val arr = JSONArray(argsJson)
+                    val args = Array(arr.length()) { i -> arr.optString(i) }
+                    putExtra("com.termux.RUN_COMMAND_ARGUMENTS", args)
+                }
+                if (workDir.isNotBlank()) {
+                    putExtra("com.termux.RUN_COMMAND_WORKDIR", workDir)
+                }
+                putExtra("com.termux.RUN_COMMAND_BACKGROUND", background)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            "OK: Sent to Termux"
+        } catch (e: Exception) {
+            "ERROR: ${e.message}"
+        }
+    }
+
+    // ==================== 11. APPS & FREEFORM FLOATING LAUNCH ====================
     @JavascriptInterface
     fun getInstalledApps(): String {
         val pm = context.packageManager
@@ -126,10 +339,10 @@ class VALBridge(
         val apps = pm.queryIntentActivities(intent, 0)
         val arr = JSONArray()
         for (ri in apps) {
-            val obj = JSONObject()
-            obj.put("name", ri.loadLabel(pm).toString())
-            obj.put("pkg", ri.activityInfo.packageName)
-            arr.put(obj)
+            arr.put(JSONObject().apply {
+                put("name", ri.loadLabel(pm).toString())
+                put("pkg", ri.activityInfo.packageName)
+            })
         }
         return arr.toString()
     }
@@ -159,12 +372,11 @@ class VALBridge(
         }
     }
 
-    // ==================== 6. MODULE STORAGE ====================
+    // ==================== 12. MODULE VAULT & SHA-256 ====================
     @JavascriptInterface
     fun saveFile(name: String, content: String): Boolean {
         return try {
-            val safeName = name.replace(Regex("[^a-zA-Z0-9_.-]"), "_")
-            File(getModulesDir(), safeName).writeText(content)
+            File(getModulesDir(), safeName(name)).writeText(content)
             true
         } catch (e: Exception) {
             false
@@ -174,12 +386,16 @@ class VALBridge(
     @JavascriptInterface
     fun readFile(name: String): String {
         return try {
-            val safeName = name.replace(Regex("[^a-zA-Z0-9_.-]"), "_")
-            val f = File(getModulesDir(), safeName)
+            val f = File(getModulesDir(), safeName(name))
             if (f.exists()) f.readText() else ""
         } catch (e: Exception) {
             ""
         }
+    }
+
+    @JavascriptInterface
+    fun deleteFile(name: String): Boolean {
+        return runCatching { File(getModulesDir(), safeName(name)).delete() }.getOrDefault(false)
     }
 
     @JavascriptInterface
@@ -189,7 +405,20 @@ class VALBridge(
         return arr.toString()
     }
 
-    // ==================== 7. CORS-FREE HTTP ====================
+    @JavascriptInterface
+    fun sha256(text: String): String = bytesToSha256(text.toByteArray(Charsets.UTF_8))
+
+    @JavascriptInterface
+    fun fileSha256(name: String): String {
+        return try {
+            val f = File(getModulesDir(), safeName(name))
+            if (f.exists()) bytesToSha256(f.readBytes()) else ""
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    // ==================== 13. CORS-FREE HTTP ====================
     @JavascriptInterface
     fun httpGet(url: String): String {
         return try {
@@ -220,7 +449,7 @@ class VALBridge(
         }
     }
 
-    // ==================== 8. TELEMETRY, DEVICE & SETTINGS ====================
+    // ==================== 14. TELEMETRY, DEVICE & SETTINGS ====================
     @JavascriptInterface
     fun getBatteryLevel(): Int {
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
@@ -244,14 +473,27 @@ class VALBridge(
         val mi = ActivityManager.MemoryInfo()
         am.getMemoryInfo(mi)
         val stat = StatFs(Environment.getDataDirectory().path)
-        val freeGb = (stat.availableBytes / (1024.0 * 1024.0 * 1024.0))
+        val freeGb = stat.availableBytes / (1024.0 * 1024.0 * 1024.0)
+        val bIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val tempC = (bIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
+        val voltageMv = bIntent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
+        val ips = radarEngine.getNetworkIps()
+        val brainObj = runCatching { JSONObject(brain.getBrainStatus()) }.getOrDefault(JSONObject())
+
         return JSONObject().apply {
             put("battery", getBatteryLevel())
+            put("batteryTempC", tempC)
+            put("batteryVoltageMv", voltageMv)
             put("freeRamMb", mi.availMem / (1024 * 1024))
             put("totalRamMb", mi.totalMem / (1024 * 1024))
             put("freeStorageGb", String.format(Locale.US, "%.1f", freeGb))
+            put("lanIp", ips.optString("lanIp", ""))
+            put("tailscaleIp", ips.optString("tailscaleIp", ""))
             put("coreService", VALCoreService.isRunning)
             put("accessibility", VALAccessibilityService.instance != null)
+            put("screenVision", screenVision.isReady())
+            put("modelRunning", brainObj.optBoolean("running", false))
+            put("model", brainObj.optString("model", ""))
         }.toString()
     }
 
@@ -265,7 +507,7 @@ class VALBridge(
 
     @JavascriptInterface
     fun openSettings(type: String) {
-        val intent = when (type.lowercase()) {
+        val intent = when (type.lowercase(Locale.US)) {
             "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
             "storage" -> Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}"))
@@ -279,20 +521,10 @@ class VALBridge(
         runCatching { context.startActivity(intent) }
     }
 
-    // ==================== 9. VOICE & UTILS ====================
-    @JavascriptInterface
-    fun speak(text: String) {
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "val_tts")
-    }
-
-    @JavascriptInterface
-    fun stopSpeaking() {
-        tts?.stop()
-    }
-
+    // ==================== 15. UTILS ====================
     @JavascriptInterface
     fun toast(msg: String) {
-        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        mainHandler.post { Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
     }
 
     @JavascriptInterface
