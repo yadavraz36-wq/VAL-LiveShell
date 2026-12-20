@@ -1,13 +1,15 @@
 package com.`val`.liveshell
 
-
 import android.annotation.SuppressLint
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -35,17 +37,62 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var valBridge: VALBridge
+    private lateinit var toggleBtn: Button
     private lateinit var codeDrawer: LinearLayout
     private lateinit var codeEditor: EditText
     private lateinit var consoleBar: TextView
-    private lateinit var liveFile: File
+    private var currentAppliedCode: String = ""
+
+    private fun getStorageDir(): File {
+        val hasAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            Environment.isExternalStorageManager()
+        if (hasAllFiles) {
+            val extDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                "VAL_OS"
+            )
+            if (extDir.exists() || extDir.mkdirs()) {
+                return extDir
+            }
+        }
+        return filesDir
+    }
+
+    private fun getLiveFile(): File = File(getStorageDir(), "val_live_index.html")
+
+    private fun getHistoryDir(): File = File(getStorageDir(), "undo_history").apply { mkdirs() }
+
+    private fun saveToHistory(code: String) {
+        if (code.isBlank()) return
+        try {
+            val histDir = getHistoryDir()
+            File(histDir, "v_${System.currentTimeMillis()}.html").writeText(code)
+            val all = histDir.listFiles()?.sortedBy { it.name } ?: return
+            if (all.size > 10) {
+                for (i in 0 until (all.size - 10)) {
+                    all[i].delete()
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun updateStorageStatus() {
+        if (!::consoleBar.isInitialized) return
+        val isExt = getStorageDir() != filesDir
+        val histCount = getHistoryDir().listFiles()?.size ?: 0
+        consoleBar.setTextColor(Color.parseColor("#00E5FF"))
+        consoleBar.text = if (isExt) {
+            "READY | Backup: /Documents/VAL_OS | Undo slots: $histCount"
+        } else {
+            "READY | Backup: App Internal (Enable ALL FILES for permanent) | Undo: $histCount"
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         enableFullscreen()
-        liveFile = File(filesDir, "val_live_index.html")
         valBridge = VALBridge(this)
 
         val root = FrameLayout(this).apply {
@@ -102,7 +149,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(webView)
 
         // 2. NATIVE FLOATING CODE BUTTON (</>)
-        val toggleBtn = Button(this).apply {
+        toggleBtn = Button(this).apply {
             text = "</>"
             setTextColor(Color.parseColor("#00FFCC"))
             textSize = 13f
@@ -118,7 +165,7 @@ class MainActivity : AppCompatActivity() {
                 topMargin = dp(14)
                 marginEnd = dp(14)
             }
-            setOnClickListener { toggleDrawer() }
+            setOnClickListener { openDrawer() }
         }
         root.addView(toggleBtn)
 
@@ -128,16 +175,16 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(root)
 
-        // Load saved VAL code or starter HUD
-        val initialCode = if (liveFile.exists()) liveFile.readText() else defaultStarterHtml()
-        codeEditor.setText(initialCode)
-        renderHtml(initialCode)
+        val liveFile = getLiveFile()
+        currentAppliedCode = if (liveFile.exists()) liveFile.readText() else defaultStarterHtml()
+        codeEditor.setText(currentAppliedCode)
+        renderHtml(currentAppliedCode)
+        updateStorageStatus()
 
-        // Back button handling (Launcher safe)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (codeDrawer.visibility == View.VISIBLE) {
-                    codeDrawer.visibility = View.GONE
+                    closeDrawer()
                 } else if (webView.canGoBack()) {
                     webView.goBack()
                 }
@@ -146,11 +193,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildCodeDrawer(): LinearLayout {
-        val drawerWidth = (resources.displayMetrics.widthPixels * 0.52f).toInt().coerceAtLeast(dp(320))
+        val drawerWidth = (resources.displayMetrics.widthPixels * 0.58f).toInt().coerceAtLeast(dp(360))
         val drawer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            background = makePillBg("#F2070C12", "#00FFCC", 12)
+            background = makePillBg("#F5070C12", "#00FFCC", 12)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = FrameLayout.LayoutParams(
                 drawerWidth,
@@ -174,13 +221,36 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "VAL LIVE CODE"
+            text = "VAL CODE"
             setTextColor(Color.parseColor("#00FFCC"))
-            textSize = 14f
+            textSize = 13f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         topBar.addView(title)
+
+        topBar.addView(makeActionBtn("UNDO", "#2B2410", "#FFD54F") {
+            val files = getHistoryDir().listFiles()?.sortedBy { it.name } ?: emptyList()
+            if (files.isEmpty()) {
+                Toast.makeText(this, "No previous version to undo", Toast.LENGTH_SHORT).show()
+            } else {
+                val lastFile = files.last()
+                val restored = lastFile.readText()
+                lastFile.delete()
+                getLiveFile().writeText(restored)
+                currentAppliedCode = restored
+                codeEditor.setText(restored)
+                renderHtml(restored)
+                updateStorageStatus()
+                Toast.makeText(this, "Undo restored (${files.size - 1} left)", Toast.LENGTH_SHORT).show()
+            }
+        })
+
+        topBar.addView(makeActionBtn("COPY", "#142634", "#80D8FF") {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText("VAL Code", codeEditor.text.toString()))
+            Toast.makeText(this, "Code Copied", Toast.LENGTH_SHORT).show()
+        })
 
         topBar.addView(makeActionBtn("PASTE", "#142634", "#00E5FF") {
             val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -196,22 +266,30 @@ class MainActivity : AppCompatActivity() {
 
         topBar.addView(makeActionBtn("APPLY", "#004D40", "#00FFCC") {
             val newCode = codeEditor.text.toString()
-            liveFile.writeText(newCode)
+            if (newCode != currentAppliedCode) {
+                saveToHistory(currentAppliedCode)
+            }
+            getLiveFile().writeText(newCode)
+            currentAppliedCode = newCode
             renderHtml(newCode)
-            codeDrawer.visibility = View.GONE
+            updateStorageStatus()
+            closeDrawer()
             Toast.makeText(this, "VAL Updated Live", Toast.LENGTH_SHORT).show()
         })
 
         topBar.addView(makeActionBtn("RESET", "#4A1010", "#FF6E6E") {
+            saveToHistory(currentAppliedCode)
             val safe = defaultStarterHtml()
-            liveFile.writeText(safe)
+            getLiveFile().writeText(safe)
+            currentAppliedCode = safe
             codeEditor.setText(safe)
             renderHtml(safe)
-            Toast.makeText(this, "Safe Mode Restored", Toast.LENGTH_SHORT).show()
+            updateStorageStatus()
+            Toast.makeText(this, "Safe Mode Restored (Undo available)", Toast.LENGTH_SHORT).show()
         })
 
         topBar.addView(makeActionBtn("X", "#1E2630", "#FFFFFF") {
-            codeDrawer.visibility = View.GONE
+            closeDrawer()
         })
 
         drawer.addView(topBar)
@@ -263,12 +341,12 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(9), dp(4), dp(9), dp(4))
             background = makePillBg(bgHex, textHex, 8)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(34)
-            ).apply { marginStart = dp(6) }
+            ).apply { marginStart = dp(5) }
             setOnClickListener { onClick() }
         }
     }
@@ -282,8 +360,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun toggleDrawer() {
-        codeDrawer.visibility = if (codeDrawer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+    private fun openDrawer() {
+        updateStorageStatus()
+        codeDrawer.visibility = View.VISIBLE
+        toggleBtn.visibility = View.GONE
+    }
+
+    private fun closeDrawer() {
+        codeDrawer.visibility = View.GONE
+        toggleBtn.visibility = View.VISIBLE
     }
 
     private fun renderHtml(html: String) {
@@ -334,7 +419,7 @@ class MainActivity : AppCompatActivity() {
     flex-direction: column;
     padding: 24px;
   }
-  .top { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #00ffcc44; padding-bottom: 14px; }
+  .top { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #00ffcc44; padding-bottom: 14px; padding-right: 68px; }
   .title { font-size: 26px; font-weight: bold; letter-spacing: 4px; text-shadow: 0 0 12px #00ffcc88; }
   .stats { font-size: 14px; color: #80f0ff; }
   .controls { display: flex; gap: 10px; margin: 16px 0; flex-wrap: wrap; }
@@ -369,15 +454,15 @@ class MainActivity : AppCompatActivity() {
 </head>
 <body>
   <div class="top">
-    <div class="title">VAL OS // LIVE SHELL</div>
+    <div class="title">VAL OS // LIVE SHELL v2</div>
     <div class="stats" id="stats">BOOTING...</div>
   </div>
   <div class="controls">
     <button class="btn" onclick="VAL.openSettings('app_info')">ALLOW RESTRICTED</button>
-    <button class="btn" onclick="VAL.openSettings('home')">SET DEFAULT HOME</button>
-    <button class="btn" onclick="VAL.openSettings('overlay')">OVERLAY</button>
     <button class="btn" onclick="VAL.openSettings('storage')">ALL FILES</button>
-    <button class="btn" onclick="VAL.speak('VAL Live Shell Online')">TEST VOICE</button>
+    <button class="btn" onclick="VAL.openSettings('overlay')">OVERLAY</button>
+    <button class="btn" onclick="VAL.openSettings('home')">SET DEFAULT HOME</button>
+    <button class="btn" onclick="VAL.speak('VAL Live Shell Version 2 Online')">TEST VOICE</button>
   </div>
   <div class="grid" id="apps">Loading apps...</div>
 
