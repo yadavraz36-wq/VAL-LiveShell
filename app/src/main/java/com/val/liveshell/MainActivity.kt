@@ -10,9 +10,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -20,6 +27,7 @@ import android.view.WindowInsetsController
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -31,22 +39,41 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : Activity() {
 
+    companion object {
+        private const val REQ_SCREEN_CAPTURE = 2001
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private lateinit var webView: WebView
+    private lateinit var agentLayer: FrameLayout
     private lateinit var brain: LocalBrainManager
     private lateinit var db: VALDatabase
+    private lateinit var wsManager: VALWebSocketManager
+    private lateinit var voiceEngine: VALVoiceEngine
+    private lateinit var radarEngine: VALRadarEngine
+    private lateinit var screenVision: VALScreenVision
     private lateinit var bridge: VALBridge
 
     private lateinit var drawerLayout: LinearLayout
     private lateinit var codeEditor: EditText
     private lateinit var consoleText: TextView
     private lateinit var fabBtn: TextView
+
+    private val agentTabs = ConcurrentHashMap<String, WebView>()
+    private var bootWatchdogRunnable: Runnable? = null
+    private var bootPending = false
+    private var bootFatalErrors = 0
 
     private val defaultHtml = """
 <!DOCTYPE html>
@@ -58,19 +85,20 @@ class MainActivity : Activity() {
 <style>
   html,body{margin:0;padding:0;width:100%;height:100%;background:#04070d;color:#d6f0ff;font-family:monospace;display:flex;align-items:center;justify-content:center;flex-direction:column;text-align:center;}
   h1{color:#00e5ff;letter-spacing:3px;margin:0 0 10px;}
-  p{opacity:.75;max-width:480px;line-height:1.5;padding:0 16px;}
-  .badge{margin-top:16px;padding:8px 14px;border:1px solid #00e5ff55;border-radius:8px;background:#0a1628;font-size:13px;}
+  p{opacity:.75;max-width:520px;line-height:1.5;padding:0 16px;}
+  .badge{margin-top:16px;padding:10px 16px;border:1px solid #00e5ff55;border-radius:8px;background:#0a1628;font-size:13px;}
 </style>
 </head>
 <body>
-  <h1>VAL OS v3 READY</h1>
-  <p>Microkernel v3 native engine active. Tap <b>&lt;/&gt;</b> at top-right to paste <b>val_os_brain_v2.html</b> and hit <b>APPLY</b>.</p>
+  <h1>VAL OS v3 FINAL</h1>
+  <p>All 11 Microkernel native engines online. Tap <b>&lt;/&gt;</b> at top-right to paste your VAL Brain HTML and hit <b>APPLY</b>.</p>
   <div class="badge" id="st">Checking native bridge...</div>
   <script>
     try {
+      VAL.notifyBootOk();
       const s = JSON.parse(VAL.getSystemStats());
       document.getElementById('st').textContent =
-        'RAM Free: ' + s.freeRamMb + ' MB | Battery: ' + s.battery + '% | Service: ' + (s.coreService ? 'ON' : 'STARTING');
+        'RAM Free: ' + s.freeRamMb + ' MB | Bat: ' + s.battery + '% (' + s.batteryTempC + 'C) | Service: ' + (s.coreService ? 'ON' : 'INIT');
     } catch(e) {
       document.getElementById('st').textContent = 'Bridge error: ' + e.message;
     }
@@ -87,10 +115,19 @@ class MainActivity : Activity() {
 
         brain = LocalBrainManager(this)
         db = VALDatabase(this)
+        wsManager = VALWebSocketManager { ev, payload -> dispatchEvent(ev, payload) }
+        voiceEngine = VALVoiceEngine(this) { ev, payload -> dispatchEvent(ev, payload) }
+        radarEngine = VALRadarEngine { ev, payload -> dispatchEvent(ev, payload) }
+        screenVision = VALScreenVision(this)
 
         VALCoreService.onFreezeCallback = {
             brain.unloadModel()
-            evalJs("window.dispatchEvent(new CustomEvent('val:safe_freeze'));")
+            wsManager.closeAll()
+            voiceEngine.shutdown()
+            radarEngine.stopUdpListener()
+            screenVision.release()
+            mainHandler.post { closeAllAgentTabs() }
+            dispatchEvent("val:safe_freeze", """{"status":"frozen"}""")
         }
         startCoreServiceSafe()
 
@@ -98,26 +135,30 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        // 1. Hardware-Accelerated WebView
+        // 1. Primary Hardware-Accelerated WebView
         webView = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                allowFileAccess = true
-                allowContentAccess = true
-                mediaPlaybackRequiresUserGesture = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                cacheMode = WebSettings.LOAD_DEFAULT
-                useWideViewPort = true
-                loadWithOverviewMode = true
-            }
+            configureWebSettings(settings)
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     evalJs("window.dispatchEvent(new CustomEvent('val:recover'));")
+                    if (bootPending && bootFatalErrors == 0) {
+                        view?.evaluateJavascript(
+                            "(function(){return !!(document.body && document.body.innerHTML.trim().length > 0);})()"
+                        ) { res ->
+                            if (res == "true") confirmBootOk()
+                        }
+                    }
+                }
+
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                    runOnUiThread {
+                        logConsole("WebView renderer crashed — triggering auto-rollback")
+                        rollbackFromWatchdog()
+                    }
+                    return true
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -127,6 +168,9 @@ class MainActivity : Activity() {
 
                 override fun onConsoleMessage(cm: ConsoleMessage): Boolean {
                     val msg = "[${cm.messageLevel()}] L${cm.lineNumber()}: ${cm.message()}"
+                    if (bootPending && cm.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                        bootFatalErrors++
+                    }
                     runOnUiThread { logConsole(msg) }
                     return true
                 }
@@ -137,8 +181,16 @@ class MainActivity : Activity() {
             context = this,
             brain = brain,
             db = db,
+            wsManager = wsManager,
+            voiceEngine = voiceEngine,
+            radarEngine = radarEngine,
+            screenVision = screenVision,
             onApplyLiveHtml = { code -> applyLiveHtmlInternal(code) },
-            onEvalJs = { js -> evalJs(js) }
+            onBootOk = { confirmBootOk() },
+            onEvalJs = { js -> evalJs(js) },
+            onAgentAction = { action, tabId, payload -> handleAgentAction(action, tabId, payload) },
+            onRequestScreenCapture = { requestScreenCaptureInternal() },
+            onAuthenticate = { title, subtitle -> authenticateInternal(title, subtitle) }
         )
 
         webView.addJavascriptInterface(bridge, "VAL")
@@ -152,7 +204,17 @@ class MainActivity : Activity() {
             )
         )
 
-        // 2. Crash-Proof Native Code Drawer
+        // 2. Multi-Tab Floating / Headless Web Agent Layer
+        agentLayer = FrameLayout(this)
+        root.addView(
+            agentLayer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // 3. Crash-Proof Native Code Drawer
         drawerLayout = buildCodeDrawer()
         drawerLayout.visibility = View.GONE
         root.addView(
@@ -163,7 +225,7 @@ class MainActivity : Activity() {
             )
         )
 
-        // 3. Top-Right </> Floating Button
+        // 4. Top-Right </> Floating Button
         fabBtn = TextView(this).apply {
             text = "</>"
             setTextColor(Color.parseColor("#00E5FF"))
@@ -187,14 +249,260 @@ class MainActivity : Activity() {
         loadCurrentLiveHtml()
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebSettings(s: WebSettings) {
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.databaseEnabled = true
+        s.allowFileAccess = true
+        s.allowContentAccess = true
+        s.mediaPlaybackRequiresUserGesture = false
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        s.cacheMode = WebSettings.LOAD_DEFAULT
+        s.useWideViewPort = true
+        s.loadWithOverviewMode = true
+    }
+
+    // ==================== 5-SEC BOOT WATCHDOG ====================
+    private fun startBootWatchdog() {
+        cancelBootWatchdog()
+        bootPending = true
+        bootFatalErrors = 0
+        bootWatchdogRunnable = Runnable {
+            if (bootPending) {
+                logConsole("5-sec Boot Watchdog triggered — rolling back!")
+                rollbackFromWatchdog()
+            }
+        }
+        mainHandler.postDelayed(bootWatchdogRunnable!!, 5000L)
+    }
+
+    private fun confirmBootOk() {
+        mainHandler.post {
+            bootPending = false
+            cancelBootWatchdog()
+        }
+    }
+
+    private fun cancelBootWatchdog() {
+        bootWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        bootWatchdogRunnable = null
+    }
+
+    private fun rollbackFromWatchdog() {
+        bootPending = false
+        cancelBootWatchdog()
+        val files = getUndoDir().listFiles()?.sortedByDescending { it.name }
+        if (!files.isNullOrEmpty()) {
+            val prev = files.first()
+            val code = prev.readText()
+            prev.delete()
+            getLiveHtmlFile().writeText(code)
+            webView.loadDataWithBaseURL("https://val.local/", code, "text/html", "UTF-8", null)
+            Toast.makeText(this, "VAL Watchdog: Auto-rolled back!", Toast.LENGTH_LONG).show()
+        } else {
+            webView.loadDataWithBaseURL("https://val.local/", defaultHtml, "text/html", "UTF-8", null)
+        }
+    }
+
+    // ==================== MULTI-TAB FLOATING WEB AGENT ====================
+    private fun handleAgentAction(action: String, tabId: String, payload: String): String {
+        val id = tabId.ifBlank { "default" }
+        return when (action) {
+            "open" -> {
+                mainHandler.post {
+                    val wv = agentTabs[id] ?: WebView(this).apply {
+                        setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        configureWebSettings(settings)
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#0B1320"))
+                            setStroke(3, Color.parseColor("#00E5FF"))
+                            cornerRadius = 18f
+                        }
+                        setPadding(4, 4, 4, 4)
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                val ev = JSONObject().put("id", id).put("url", url ?: "").toString()
+                                dispatchEvent("val:agent_loaded", ev)
+                            }
+                        }
+                        visibility = View.GONE
+                        val lp = FrameLayout.LayoutParams(900, 650).apply {
+                            leftMargin = 80
+                            topMargin = 100
+                        }
+                        agentLayer.addView(this, lp)
+                        agentTabs[id] = this
+                    }
+                    if (payload.startsWith("html:")) {
+                        wv.loadDataWithBaseURL("https://val.agent/", payload.removePrefix("html:"), "text/html", "UTF-8", null)
+                    } else {
+                        wv.loadUrl(payload)
+                    }
+                }
+                "OK"
+            }
+            "show" -> {
+                mainHandler.post {
+                    val wv = agentTabs[id] ?: return@post
+                    val parts = payload.split(",").mapNotNull { it.trim().toIntOrNull() }
+                    val x = parts.getOrElse(0) { 80 }
+                    val y = parts.getOrElse(1) { 100 }
+                    val w = parts.getOrElse(2) { 960 }.coerceAtLeast(200)
+                    val h = parts.getOrElse(3) { 640 }.coerceAtLeast(160)
+                    val lp = FrameLayout.LayoutParams(w, h).apply {
+                        leftMargin = x.coerceAtLeast(0)
+                        topMargin = y.coerceAtLeast(0)
+                    }
+                    wv.layoutParams = lp
+                    wv.visibility = View.VISIBLE
+                    wv.bringToFront()
+                }
+                "OK"
+            }
+            "hide" -> {
+                mainHandler.post { agentTabs[id]?.visibility = View.GONE }
+                "OK"
+            }
+            "eval" -> {
+                mainHandler.post {
+                    val wv = agentTabs[id] ?: return@post
+                    wv.evaluateJavascript(payload) { res ->
+                        val ev = JSONObject().put("id", id).put("result", res ?: "null").toString()
+                        dispatchEvent("val:agent_eval", ev)
+                    }
+                }
+                "OK"
+            }
+            "close" -> {
+                mainHandler.post {
+                    agentTabs.remove(id)?.let { wv ->
+                        agentLayer.removeView(wv)
+                        runCatching { wv.stopLoading(); wv.loadUrl("about:blank"); wv.destroy() }
+                    }
+                }
+                "OK"
+            }
+            "list" -> {
+                val arr = JSONArray()
+                agentTabs.keys.forEach { arr.put(it) }
+                arr.toString()
+            }
+            else -> "ERROR: Unknown action"
+        }
+    }
+
+    private fun closeAllAgentTabs() {
+        val ids = agentTabs.keys.toList()
+        ids.forEach { id ->
+            agentTabs.remove(id)?.let { wv ->
+                agentLayer.removeView(wv)
+                runCatching { wv.stopLoading(); wv.destroy() }
+            }
+        }
+    }
+
+    // ==================== SCREEN VISION (MEDIA PROJECTION) ====================
+    private fun requestScreenCaptureInternal(): Boolean {
+        return try {
+            mainHandler.post {
+                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                @Suppress("DEPRECATION")
+                startActivityForResult(mpm.createScreenCaptureIntent(), REQ_SCREEN_CAPTURE)
+            }
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SCREEN_CAPTURE) {
+            if (resultCode == RESULT_OK && data != null) {
+                VALCoreService.onProjectionReady = {
+                    mainHandler.post {
+                        runCatching {
+                            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                            val mp = mpm.getMediaProjection(resultCode, data)
+                            if (mp != null) {
+                                screenVision.attachProjection(mp)
+                                dispatchEvent("val:screen_ready", """{"ready":true}""")
+                            } else {
+                                dispatchEvent("val:screen_ready", """{"ready":false}""")
+                            }
+                        }.onFailure {
+                            dispatchEvent("val:screen_ready", JSONObject().put("ready", false).put("error", it.message).toString())
+                        }
+                    }
+                }
+                val svcIntent = Intent(this, VALCoreService::class.java).apply {
+                    action = VALCoreService.ACTION_ENABLE_PROJECTION
+                }
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent)
+                    else startService(svcIntent)
+                }
+            } else {
+                dispatchEvent("val:screen_ready", """{"ready":false,"denied":true}""")
+            }
+        }
+    }
+
+    // ==================== BIOMETRIC / PIN SECURITY GATE ====================
+    private fun authenticateInternal(title: String, subtitle: String) {
+        mainHandler.post {
+            runCatching {
+                val builder = BiometricPrompt.Builder(this)
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    builder.setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    builder.setDeviceCredentialAllowed(true)
+                }
+                val prompt = builder.build()
+                prompt.authenticate(
+                    CancellationSignal(),
+                    mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                            dispatchEvent("val:auth_result", """{"success":true}""")
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            dispatchEvent(
+                                "val:auth_result",
+                                JSONObject().put("success", false).put("error", errString?.toString() ?: "error").toString()
+                            )
+                        }
+
+                        override fun onAuthenticationFailed() {
+                            dispatchEvent("val:auth_result", """{"success":false,"error":"mismatch"}""")
+                        }
+                    }
+                )
+            }.onFailure {
+                dispatchEvent(
+                    "val:auth_result",
+                    JSONObject().put("success", false).put("error", it.message ?: "unavailable").toString()
+                )
+            }
+        }
+    }
+
+    // ==================== CORE SERVICE, PERMISSIONS & FULLSCREEN ====================
     private fun startCoreServiceSafe() {
         runCatching {
             val intent = Intent(this, VALCoreService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
-            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
+            else startService(intent)
         }
     }
 
@@ -229,6 +537,7 @@ class MainActivity : Activity() {
         }
     }
 
+    // ==================== VAULT STORAGE & UNDO ====================
     private fun hasAllFilesAccess(): Boolean {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
     }
@@ -269,8 +578,9 @@ class MainActivity : Activity() {
             if (liveFile.exists()) saveUndoSnapshot(liveFile.readText())
             liveFile.writeText(code)
             runOnUiThread {
+                startBootWatchdog()
                 webView.loadDataWithBaseURL("https://val.local/", code, "text/html", "UTF-8", null)
-                logConsole("Applied live HTML (${code.length} chars) | Vault: ${liveFile.absolutePath}")
+                logConsole("Applied live HTML (${code.length} chars) | Watchdog armed")
             }
             true
         } catch (e: Exception) {
@@ -286,9 +596,11 @@ class MainActivity : Activity() {
         } else {
             defaultHtml
         }
+        startBootWatchdog()
         webView.loadDataWithBaseURL("https://val.local/", html, "text/html", "UTF-8", null)
     }
 
+    // ==================== NATIVE CODE DRAWER ====================
     private fun buildCodeDrawer(): LinearLayout {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -365,7 +677,7 @@ class MainActivity : Activity() {
             textSize = 11f
             setPadding(14, 10, 14, 10)
             maxLines = 4
-            text = "VAL Microkernel v3 Console Ready"
+            text = "VAL Microkernel v3 Final Console Ready"
         }
         container.addView(
             consoleText,
@@ -413,6 +725,11 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun dispatchEvent(eventName: String, jsonPayload: String) {
+        val quoted = JSONObject.quote(jsonPayload)
+        evalJs("window.dispatchEvent(new CustomEvent('$eventName',{detail:JSON.parse($quoted)}));")
+    }
+
     private fun evalJs(js: String) {
         runOnUiThread {
             if (::webView.isInitialized) {
@@ -456,7 +773,13 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cancelBootWatchdog()
+        runCatching { closeAllAgentTabs() }
         runCatching { bridge.shutdown() }
+        runCatching { wsManager.closeAll() }
+        runCatching { voiceEngine.shutdown() }
+        runCatching { radarEngine.stopUdpListener() }
+        runCatching { screenVision.release() }
         runCatching { brain.unloadModel() }
         runCatching { db.closeAll() }
         super.onDestroy()
