@@ -1,4 +1,5 @@
-package com.val.liveshell
+package com.`val`.liveshell
+
 
 import android.content.ClipData
 import android.content.ClipboardManager
