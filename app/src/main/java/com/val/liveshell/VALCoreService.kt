@@ -10,10 +10,14 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.net.URLDecoder
 
 class VALCoreService : Service() {
 
@@ -83,7 +87,7 @@ class VALCoreService : Service() {
             .setContentTitle("VAL OS Microkernel v3")
             .setContentText(
                 if (enableProjection) "Mesh :8001 + Screen Vision Active"
-                else "Mesh :8001 active | Idle RAM minimal"
+                else "Mesh :8001 + Static Server Active"
             )
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .addAction(
@@ -127,9 +131,19 @@ class VALCoreService : Service() {
         }
     }
 
+    private fun getVaultRoot(): File {
+        val dir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "VAL_OS")
+        } else {
+            filesDir
+        }
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
     private fun startMeshServer() {
         runCatching {
-            meshServer = MeshHttpServer(8001).apply { start() }
+            meshServer = MeshHttpServer(8001) { getVaultRoot() }.apply { start() }
         }
     }
 
@@ -143,23 +157,69 @@ class VALCoreService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private class MeshHttpServer(port: Int) : NanoHTTPD(port) {
+    private class MeshHttpServer(
+        port: Int,
+        private val rootProvider: () -> File
+    ) : NanoHTTPD(port) {
+
+        private fun withCors(resp: Response): Response {
+            resp.addHeader("Access-Control-Allow-Origin", "*")
+            resp.addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            resp.addHeader("Access-Control-Allow-Headers", "*")
+            return resp
+        }
+
+        private fun guessMime(name: String): String {
+            return when (name.substringAfterLast('.', "").lowercase()) {
+                "html", "htm" -> "text/html; charset=utf-8"
+                "js", "mjs" -> "application/javascript; charset=utf-8"
+                "css" -> "text/css; charset=utf-8"
+                "json", "jsonl" -> "application/json; charset=utf-8"
+                "svg" -> "image/svg+xml"
+                "png" -> "image/png"
+                "jpg", "jpeg" -> "image/jpeg"
+                "webp" -> "image/webp"
+                "mp4" -> "video/mp4"
+                "wav" -> "audio/wav"
+                "mp3" -> "audio/mpeg"
+                "wasm" -> "application/wasm"
+                "glb" -> "model/gltf-binary"
+                "gltf" -> "model/gltf+json"
+                "txt", "md", "csv" -> "text/plain; charset=utf-8"
+                else -> "application/octet-stream"
+            }
+        }
+
         override fun serve(session: IHTTPSession): Response {
+            if (session.method == Method.OPTIONS) {
+                return withCors(newFixedLengthResponse(Response.Status.OK, "text/plain", ""))
+            }
             val uri = session.uri ?: "/"
-            return when (uri) {
-                "/ping", "/status" -> {
+            return when {
+                uri == "/ping" || uri == "/status" -> {
                     val json = JSONObject().apply {
                         put("status", "ok")
                         put("node", "VAL-OS-Pad2")
                         put("accessibility", VALAccessibilityService.instance != null)
+                        put("notifications", VALNotificationService.instance != null)
                     }
-                    newFixedLengthResponse(Response.Status.OK, "application/json", json.toString())
+                    withCors(newFixedLengthResponse(Response.Status.OK, "application/json", json.toString()))
                 }
-                "/freeze" -> {
+                uri == "/freeze" -> {
                     onFreezeCallback?.invoke()
-                    newFixedLengthResponse(Response.Status.OK, "application/json", """{"status":"frozen"}""")
+                    withCors(newFixedLengthResponse(Response.Status.OK, "application/json", """{"status":"frozen"}"""))
                 }
-                else -> newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "VAL Mesh :8001")
+                uri.startsWith("/files/") -> {
+                    val rel = URLDecoder.decode(uri.removePrefix("/files/"), "UTF-8")
+                    val root = rootProvider().canonicalFile
+                    val target = File(root, rel).canonicalFile
+                    if (!target.path.startsWith(root.path) || !target.exists() || !target.isFile) {
+                        withCors(newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not found"))
+                    } else {
+                        withCors(newChunkedResponse(Response.Status.OK, guessMime(target.name), FileInputStream(target)))
+                    }
+                }
+                else -> withCors(newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "VAL Mesh :8001"))
             }
         }
     }
