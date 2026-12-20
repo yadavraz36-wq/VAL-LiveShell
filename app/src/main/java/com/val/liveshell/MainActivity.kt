@@ -11,12 +11,15 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -35,8 +38,11 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
 class MainActivity : AppCompatActivity() {
@@ -48,6 +54,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var codeEditor: EditText
     private lateinit var consoleBar: TextView
     private var currentAppliedCode: String = ""
+    private var latestWebStateJson: String = "{}"
+    private var lastSavedSignature: String = ""
+
+    private val recorderHandler = Handler(Looper.getMainLooper())
+    private var isRecordingActive = false
+
+    private val secondBySecondRecorder = object : Runnable {
+        override fun run() {
+            if (!isRecordingActive) return
+            recordTick1Sec("tick_1s")
+            recorderHandler.postDelayed(this, 1000L)
+        }
+    }
 
     private val importFileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -57,12 +76,12 @@ class MainActivity : AppCompatActivity() {
             val fileName = getFileNameFromUri(uri)
             val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
             if (bytes == null || bytes.isEmpty()) {
-                Toast.makeText(this, "File empty or unreadable", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "File empty", Toast.LENGTH_SHORT).show()
                 return@registerForActivityResult
             }
             val extracted = readHtmlFromBytes(bytes, fileName)
             if (extracted.isBlank()) {
-                Toast.makeText(this, "No HTML found in $fileName", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "No HTML in $fileName", Toast.LENGTH_SHORT).show()
                 return@registerForActivityResult
             }
             applyNewCode(extracted, "Imported: $fileName")
@@ -71,24 +90,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun getStorageDir(): File {
+    private fun getSdRootDir(): File {
         val hasAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             Environment.isExternalStorageManager()
         if (hasAllFiles) {
-            val extDir = File(
+            val docsDir = File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-                "VAL_OS"
+                "VAL_OS_CONTINUOUS"
             )
-            if (extDir.exists() || extDir.mkdirs()) {
-                return extDir
-            }
+            if (docsDir.exists() || docsDir.mkdirs()) return docsDir
+
+            val sdDir = File(Environment.getExternalStorageDirectory(), "VAL_OS_CONTINUOUS")
+            if (sdDir.exists() || sdDir.mkdirs()) return sdDir
         }
-        return filesDir
+        return File(filesDir, "VAL_OS_CONTINUOUS").apply { mkdirs() }
     }
 
-    private fun getLiveFile(): File = File(getStorageDir(), "val_live_index.html")
+    private fun getStreamDir(): File = File(getSdRootDir(), "stream_1s").apply { mkdirs() }
+    private fun getHistoryDir(): File = File(getSdRootDir(), "undo_history").apply { mkdirs() }
+    private fun getLiveFile(): File = File(getSdRootDir(), "val_live_index.html")
+    private fun getLatestBundleFile(): File = File(getSdRootDir(), "val_continuous_latest.json")
+    private fun getJournalFile(): File = File(getStreamDir(), "events_1s.jsonl")
 
-    private fun getHistoryDir(): File = File(getStorageDir(), "undo_history").apply { mkdirs() }
+    private fun sha256(text: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        return md.digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
 
     private fun saveToHistory(code: String) {
         if (code.isBlank()) return
@@ -97,11 +124,130 @@ class MainActivity : AppCompatActivity() {
             File(histDir, "v_${System.currentTimeMillis()}.html").writeText(code)
             val all = histDir.listFiles()?.sortedBy { it.name } ?: return
             if (all.size > 10) {
-                for (i in 0 until (all.size - 10)) {
-                    all[i].delete()
-                }
+                for (i in 0 until (all.size - 10)) all[i].delete()
             }
         } catch (_: Exception) {}
+    }
+
+    @JavascriptInterface
+    fun pushState(jsonStr: String) {
+        latestWebStateJson = jsonStr.ifBlank { "{}" }
+        recordTick1Sec("web_state")
+    }
+
+    private fun buildFullStatePayload(reason: String): JSONObject {
+        val histArray = JSONArray()
+        getHistoryDir().listFiles()?.sortedBy { it.name }?.takeLast(10)?.forEach { f ->
+            histArray.put(
+                JSONObject()
+                    .put("name", f.name)
+                    .put("code", f.readText())
+            )
+        }
+        val editorText = if (::codeEditor.isInitialized) codeEditor.text.toString() else currentAppliedCode
+        return JSONObject()
+            .put("ts", System.currentTimeMillis())
+            .put("reason", reason)
+            .put("device", Build.MODEL)
+            .put("code_live", currentAppliedCode)
+            .put("code_editor", editorText)
+            .put("web_state", latestWebStateJson)
+            .put("undo_history", histArray)
+    }
+
+    private fun recordTick1Sec(reason: String) {
+        try {
+            val now = System.currentTimeMillis()
+            val payload = buildFullStatePayload(reason)
+            val raw = payload.toString()
+            val hash = sha256(raw)
+
+            val bundle = JSONObject()
+                .put("sha256", hash)
+                .put("payload", payload)
+            val bundleText = bundle.toString()
+
+            val latestFile = getLatestBundleFile()
+            val tmpFile = File(getSdRootDir(), "val_continuous_latest.tmp")
+            tmpFile.writeText(bundleText)
+            tmpFile.renameTo(latestFile)
+
+            if (hash != lastSavedSignature || reason != "tick_1s") {
+                lastSavedSignature = hash
+                val frameFile = File(getStreamDir(), "s_${now}.json")
+                frameFile.writeText(bundleText)
+                val eventLine = JSONObject()
+                    .put("ts", now)
+                    .put("reason", reason)
+                    .put("sha256", hash)
+                    .put("code_len", currentAppliedCode.length)
+                    .toString() + "\n"
+                getJournalFile().appendText(eventLine)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun recoverFromSd1Sec() {
+        try {
+            val root = getSdRootDir()
+            val latestFile = getLatestBundleFile()
+            val target = if (latestFile.exists() && latestFile.length() > 0L) {
+                latestFile
+            } else {
+                getStreamDir().listFiles()?.filter { it.isFile && it.extension == "json" }
+                    ?.maxByOrNull { it.lastModified() }
+            }
+
+            if (target == null || !target.exists()) {
+                Toast.makeText(this, "No SD backup found in ${root.absolutePath}", Toast.LENGTH_LONG).show()
+                return
+            }
+
+            val outer = JSONObject(target.readText())
+            val payload = outer.optJSONObject("payload") ?: run {
+                Toast.makeText(this, "Corrupt SD backup", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val expectedHash = outer.optString("sha256", "")
+            if (expectedHash.isNotEmpty() && expectedHash != sha256(payload.toString())) {
+                Toast.makeText(this, "Checksum mismatch", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val histArray = payload.optJSONArray("undo_history")
+            if (histArray != null) {
+                val histDir = getHistoryDir()
+                histDir.listFiles()?.forEach { it.delete() }
+                for (i in 0 until histArray.length()) {
+                    val item = histArray.optJSONObject(i) ?: continue
+                    val name = item.optString("name", "v_$i.html")
+                    File(histDir, name).writeText(item.optString("code", ""))
+                }
+            }
+
+            val restoredCode = payload.optString("code_live", "")
+                .ifBlank { payload.optString("code_editor", "") }
+                .ifBlank { defaultStarterHtml() }
+
+            latestWebStateJson = payload.optString("web_state", "{}")
+            getLiveFile().writeText(restoredCode)
+            currentAppliedCode = restoredCode
+            codeEditor.setText(restoredCode)
+            renderHtml(restoredCode)
+            updateStorageStatus()
+            closeDrawer()
+
+            val quoted = JSONObject.quote(latestWebStateJson)
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('val:recover', { detail: $quoted }));",
+                null
+            )
+
+            Toast.makeText(this, "RECOVERED in <1s", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Recover error: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun applyNewCode(newCode: String, toastMessage: String) {
@@ -112,6 +258,7 @@ class MainActivity : AppCompatActivity() {
         currentAppliedCode = newCode
         codeEditor.setText(newCode)
         renderHtml(newCode)
+        recordTick1Sec("apply")
         updateStorageStatus()
         closeDrawer()
         Toast.makeText(this, toastMessage, Toast.LENGTH_SHORT).show()
@@ -137,28 +284,23 @@ class MainActivity : AppCompatActivity() {
         val lower = trimmed.lowercase()
         val htmlEndIdx = lower.lastIndexOf("</html>")
 
-        // 1. Full HTML with DOCTYPE
         val doctypeIdx = lower.indexOf("<!doctype html")
         if (doctypeIdx != -1 && htmlEndIdx > doctypeIdx) {
             val extracted = trimmed.substring(doctypeIdx, htmlEndIdx + 7).trim()
             return Pair(extracted, extracted.length < trimmed.length)
         }
 
-        // 2. Full HTML starting with <html
         val htmlStartIdx = lower.indexOf("<html")
         if (htmlStartIdx != -1 && htmlEndIdx > htmlStartIdx) {
             val extracted = trimmed.substring(htmlStartIdx, htmlEndIdx + 7).trim()
             return Pair(extracted, extracted.length < trimmed.length)
         }
 
-        // 3. Markdown code fence ```html ... ```
         val fenceRegex = Regex("```(?:html|htm)?\\s*\\n([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
         val match = fenceRegex.find(trimmed)
         if (match != null) {
             val inside = match.groupValues[1].trim()
-            if (inside.isNotEmpty()) {
-                return Pair(inside, true)
-            }
+            if (inside.isNotEmpty()) return Pair(inside, true)
         }
 
         return Pair(trimmed, false)
@@ -183,15 +325,11 @@ class MainActivity : AppCompatActivity() {
                         val name = entry.name.lowercase()
                         if (!name.startsWith("__macosx/") && !name.contains("/.")) {
                             when {
-                                name.endsWith("index.html") -> {
-                                    indexHtml = zis.readBytes().toString(Charsets.UTF_8)
-                                }
-                                anyHtml == null && (name.endsWith(".html") || name.endsWith(".htm")) -> {
+                                name.endsWith("index.html") -> indexHtml = zis.readBytes().toString(Charsets.UTF_8)
+                                anyHtml == null && (name.endsWith(".html") || name.endsWith(".htm")) ->
                                     anyHtml = zis.readBytes().toString(Charsets.UTF_8)
-                                }
-                                anyTxt == null && name.endsWith(".txt") -> {
+                                anyTxt == null && name.endsWith(".txt") ->
                                     anyTxt = zis.readBytes().toString(Charsets.UTF_8)
-                                }
                             }
                         }
                     }
@@ -199,19 +337,16 @@ class MainActivity : AppCompatActivity() {
                     entry = zis.nextEntry
                 }
             }
-            val raw = indexHtml ?: anyHtml ?: anyTxt ?: ""
-            return extractHtmlSmart(raw).first
+            return extractHtmlSmart(indexHtml ?: anyHtml ?: anyTxt ?: "").first
         }
-
-        val raw = bytes.toString(Charsets.UTF_8)
-        return extractHtmlSmart(raw).first
+        return extractHtmlSmart(bytes.toString(Charsets.UTF_8)).first
     }
 
     private fun importLatestFromDownloads() {
         val hasAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             Environment.isExternalStorageManager()
         if (!hasAllFiles) {
-            Toast.makeText(this, "Enable ALL FILES permission or use IMPORT", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Enable ALL FILES or use IMPORT", Toast.LENGTH_LONG).show()
             return
         }
         try {
@@ -222,16 +357,14 @@ class MainActivity : AppCompatActivity() {
                 ?.maxByOrNull { it.lastModified() }
 
             if (latestFile == null) {
-                Toast.makeText(this, "No .html/.zip/.txt found in Downloads", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "No file in Downloads", Toast.LENGTH_SHORT).show()
                 return
             }
-
             val extracted = readHtmlFromBytes(latestFile.readBytes(), latestFile.name)
             if (extracted.isBlank()) {
-                Toast.makeText(this, "No HTML found inside ${latestFile.name}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "No HTML in ${latestFile.name}", Toast.LENGTH_SHORT).show()
                 return
             }
-
             applyNewCode(extracted, "Loaded: ${latestFile.name}")
         } catch (e: Exception) {
             Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_LONG).show()
@@ -240,14 +373,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateStorageStatus() {
         if (!::consoleBar.isInitialized) return
-        val isExt = getStorageDir() != filesDir
-        val histCount = getHistoryDir().listFiles()?.size ?: 0
+        val dir = getSdRootDir()
+        val frames = getStreamDir().listFiles()?.size ?: 0
         consoleBar.setTextColor(Color.parseColor("#00E5FF"))
-        consoleBar.text = if (isExt) {
-            "READY | Backup: /Documents/VAL_OS | Undo slots: $histCount"
-        } else {
-            "READY | Backup: App Internal (Enable ALL FILES for permanent) | Undo: $histCount"
-        }
+        consoleBar.text = "1S REC | ${dir.absolutePath} | Frames: $frames"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -265,7 +394,6 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // 1. LIVE WEBVIEW ENGINE
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#05080D"))
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -285,6 +413,7 @@ class MainActivity : AppCompatActivity() {
                 loadWithOverviewMode = true
             }
             addJavascriptInterface(valBridge, "VAL")
+            addJavascriptInterface(this@MainActivity, "VAL_REC")
             webViewClient = WebViewClient()
             webChromeClient = object : WebChromeClient() {
                 override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
@@ -310,7 +439,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(webView)
 
-        // 2. NATIVE FLOATING CODE BUTTON (</>)
         toggleBtn = Button(this).apply {
             text = "</>"
             setTextColor(Color.parseColor("#00FFCC"))
@@ -331,16 +459,25 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(toggleBtn)
 
-        // 3. NATIVE CODE DRAWER (CRASH-PROOF LAYER)
         codeDrawer = buildCodeDrawer()
         root.addView(codeDrawer)
 
         setContentView(root)
 
+        val bundleFile = getLatestBundleFile()
         val liveFile = getLiveFile()
-        currentAppliedCode = if (liveFile.exists()) liveFile.readText() else defaultStarterHtml()
+        currentAppliedCode = when {
+            bundleFile.exists() && bundleFile.length() > 0L -> {
+                val p = JSONObject(bundleFile.readText()).optJSONObject("payload")
+                latestWebStateJson = p?.optString("web_state", "{}") ?: "{}"
+                p?.optString("code_live", "")?.ifBlank { defaultStarterHtml() } ?: defaultStarterHtml()
+            }
+            liveFile.exists() -> liveFile.readText()
+            else -> defaultStarterHtml()
+        }
         codeEditor.setText(currentAppliedCode)
         renderHtml(currentAppliedCode)
+        recordTick1Sec("boot")
         updateStorageStatus()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -372,7 +509,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Row 1: Title + Quick File Import + Close
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -391,6 +527,10 @@ class MainActivity : AppCompatActivity() {
         }
         headerRow.addView(title)
 
+        headerRow.addView(makeActionBtn("RECOVER", "#123A2A", "#00FFB3") {
+            recoverFromSd1Sec()
+        })
+
         headerRow.addView(makeActionBtn("IMPORT", "#1B2E1E", "#69F0AE") {
             importFileLauncher.launch(arrayOf("*/*"))
         })
@@ -405,7 +545,6 @@ class MainActivity : AppCompatActivity() {
 
         drawer.addView(headerRow)
 
-        // Row 2: Editor Actions (Scrollable for split-screen / portrait safety)
         val actionScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -422,7 +561,7 @@ class MainActivity : AppCompatActivity() {
         actionBar.addView(makeActionBtn("UNDO", "#2B2410", "#FFD54F", firstBtn = true) {
             val files = getHistoryDir().listFiles()?.sortedBy { it.name } ?: emptyList()
             if (files.isEmpty()) {
-                Toast.makeText(this, "No previous version to undo", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "No undo", Toast.LENGTH_SHORT).show()
             } else {
                 val lastFile = files.last()
                 val restored = lastFile.readText()
@@ -431,15 +570,15 @@ class MainActivity : AppCompatActivity() {
                 currentAppliedCode = restored
                 codeEditor.setText(restored)
                 renderHtml(restored)
+                recordTick1Sec("undo")
                 updateStorageStatus()
-                Toast.makeText(this, "Undo restored (${files.size - 1} left)", Toast.LENGTH_SHORT).show()
             }
         })
 
         actionBar.addView(makeActionBtn("COPY", "#142634", "#80D8FF") {
             val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cb.setPrimaryClip(ClipData.newPlainText("VAL Code", codeEditor.text.toString()))
-            Toast.makeText(this, "Code Copied", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
         })
 
         actionBar.addView(makeActionBtn("PASTE", "#142634", "#00E5FF") {
@@ -447,19 +586,16 @@ class MainActivity : AppCompatActivity() {
             val clip = cb.primaryClip
             if (clip != null && clip.itemCount > 0) {
                 val raw = clip.getItemAt(0).coerceToText(this).toString()
-                val (cleaned, wasExtracted) = extractHtmlSmart(raw)
+                val (cleaned, _) = extractHtmlSmart(raw)
                 codeEditor.setText(cleaned)
-                val msg = if (wasExtracted) "Smart Paste: HTML extracted" else "Pasted from Clipboard"
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "Clipboard empty", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Pasted", Toast.LENGTH_SHORT).show()
             }
         })
 
         actionBar.addView(makeActionBtn("APPLY", "#004D40", "#00FFCC") {
             val raw = codeEditor.text.toString()
             val (cleaned, _) = extractHtmlSmart(raw)
-            applyNewCode(cleaned, "VAL Updated Live")
+            applyNewCode(cleaned, "Applied")
         })
 
         actionBar.addView(makeActionBtn("RESET", "#4A1010", "#FF6E6E") {
@@ -469,19 +605,17 @@ class MainActivity : AppCompatActivity() {
             currentAppliedCode = safe
             codeEditor.setText(safe)
             renderHtml(safe)
+            recordTick1Sec("reset")
             updateStorageStatus()
-            Toast.makeText(this, "Safe Mode Restored (Undo available)", Toast.LENGTH_SHORT).show()
         })
 
         actionScroll.addView(actionBar)
         drawer.addView(actionScroll)
 
-        // Monospace Code Editor
         codeEditor = EditText(this).apply {
             setBackgroundColor(Color.parseColor("#04070B"))
             setTextColor(Color.parseColor("#D6F8FF"))
             setHintTextColor(Color.parseColor("#557080"))
-            hint = "Paste, edit, or IMPORT (.html / .zip / .txt) VAL code here..."
             textSize = 12f
             typeface = Typeface.MONOSPACE
             gravity = Gravity.TOP or Gravity.START
@@ -495,9 +629,8 @@ class MainActivity : AppCompatActivity() {
         }
         drawer.addView(codeEditor)
 
-        // Live Console Bar
         consoleBar = TextView(this).apply {
-            text = "CONSOLE: Ready"
+            text = "1S REC"
             setTextColor(Color.parseColor("#00E5FF"))
             setBackgroundColor(Color.parseColor("#0B131E"))
             textSize = 11f
@@ -578,6 +711,20 @@ class MainActivity : AppCompatActivity() {
         if (hasFocus) enableFullscreen()
     }
 
+    override fun onResume() {
+        super.onResume()
+        isRecordingActive = true
+        recorderHandler.removeCallbacks(secondBySecondRecorder)
+        recorderHandler.post(secondBySecondRecorder)
+    }
+
+    override fun onPause() {
+        isRecordingActive = false
+        recorderHandler.removeCallbacks(secondBySecondRecorder)
+        recordTick1Sec("pause")
+        super.onPause()
+    }
+
     private fun dp(value: Int): Int {
         return TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
@@ -587,6 +734,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        isRecordingActive = false
+        recorderHandler.removeCallbacks(secondBySecondRecorder)
+        recordTick1Sec("destroy")
         valBridge.shutdown()
         webView.destroy()
         super.onDestroy()
