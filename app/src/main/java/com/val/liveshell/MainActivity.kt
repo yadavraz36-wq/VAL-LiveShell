@@ -39,11 +39,14 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -118,184 +121,256 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableImmersiveFullscreen()
-        requestBasicPermissions()
-        captureShareIntent(intent)
+        installCrashLogger()
 
-        brain = LocalBrainManager(this)
-        db = VALDatabase(this)
-        wsManager = VALWebSocketManager { ev, payload -> dispatchEvent(ev, payload) }
-        voiceEngine = VALVoiceEngine(this) { ev, payload -> dispatchEvent(ev, payload) }
-        radarEngine = VALRadarEngine { ev, payload -> dispatchEvent(ev, payload) }
-        screenVision = VALScreenVision(this)
-        alarmScheduler = VALAlarmScheduler(this)
-        overlayManager = VALOverlayManager(this) { ev, payload -> dispatchEvent(ev, payload) }
-        sensorEngine = VALSensorEngine(this) { ev, payload -> dispatchEvent(ev, payload) }
+        try {
+            runCatching { captureShareIntent(intent) }
 
-        VALNotificationService.onNotificationEvent = { ev, payload -> dispatchEvent(ev, payload) }
-        VALAlarmReceiver.onAlarmFired = { payload -> dispatchEvent("val:alarm", payload) }
+            brain = LocalBrainManager(this)
+            db = VALDatabase(this)
+            wsManager = VALWebSocketManager { ev, payload -> dispatchEvent(ev, payload) }
+            voiceEngine = VALVoiceEngine(this) { ev, payload -> dispatchEvent(ev, payload) }
+            radarEngine = VALRadarEngine { ev, payload -> dispatchEvent(ev, payload) }
+            screenVision = VALScreenVision(this)
+            alarmScheduler = VALAlarmScheduler(this)
+            overlayManager = VALOverlayManager(this) { ev, payload -> dispatchEvent(ev, payload) }
+            sensorEngine = VALSensorEngine(this) { ev, payload -> dispatchEvent(ev, payload) }
 
-        VALCoreService.onFreezeCallback = {
-            brain.unloadModel()
-            wsManager.closeAll()
-            voiceEngine.shutdown()
-            radarEngine.stopUdpListener()
-            screenVision.release()
-            sensorEngine.stopAll()
-            overlayManager.hide()
-            mainHandler.post { closeAllAgentTabs() }
-            dispatchEvent("val:safe_freeze", """{"status":"frozen"}""")
-        }
-        startCoreServiceSafe()
+            VALNotificationService.onNotificationEvent = { ev, payload -> dispatchEvent(ev, payload) }
+            VALAlarmReceiver.onAlarmFired = { payload -> dispatchEvent("val:alarm", payload) }
 
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-        }
+            VALCoreService.onFreezeCallback = {
+                runCatching { brain.unloadModel() }
+                runCatching { wsManager.closeAll() }
+                runCatching { voiceEngine.shutdown() }
+                runCatching { radarEngine.stopUdpListener() }
+                runCatching { screenVision.release() }
+                runCatching { sensorEngine.stopAll() }
+                runCatching { overlayManager.hide() }
+                mainHandler.post { closeAllAgentTabs() }
+                dispatchEvent("val:safe_freeze", """{"status":"frozen"}""")
+            }
 
-        // 1. Primary Hardware-Accelerated WebView
-        webView = WebView(this).apply {
-            setBackgroundColor(Color.BLACK)
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            configureWebSettings(settings)
-            webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    evalJs("window.dispatchEvent(new CustomEvent('val:recover'));")
-                    if (bootPending && bootFatalErrors == 0) {
-                        view?.evaluateJavascript(
-                            "(function(){return !!(document.body && document.body.innerHTML.trim().length > 0);})()"
-                        ) { res ->
-                            if (res == "true") confirmBootOk()
+            val root = FrameLayout(this).apply {
+                setBackgroundColor(Color.BLACK)
+            }
+
+            // 1. Primary Hardware-Accelerated WebView
+            webView = WebView(this).apply {
+                setBackgroundColor(Color.BLACK)
+                setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                configureWebSettings(settings)
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        evalJs("window.dispatchEvent(new CustomEvent('val:recover'));")
+                        if (bootPending && bootFatalErrors == 0) {
+                            view?.evaluateJavascript(
+                                "(function(){return !!(document.body && document.body.innerHTML.trim().length > 0);})()"
+                            ) { res ->
+                                if (res == "true") confirmBootOk()
+                            }
+                        }
+                    }
+
+                    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                        runOnUiThread {
+                            logConsole("WebView renderer crashed — triggering auto-rollback")
+                            rollbackFromWatchdog()
+                        }
+                        return true
+                    }
+                }
+                webChromeClient = object : WebChromeClient() {
+                    override fun onPermissionRequest(request: PermissionRequest) {
+                        runOnUiThread { request.grant(request.resources) }
+                    }
+
+                    override fun onConsoleMessage(cm: ConsoleMessage): Boolean {
+                        val msg = "[${cm.messageLevel()}] L${cm.lineNumber()}: ${cm.message()}"
+                        if (bootPending && cm.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                            bootFatalErrors++
+                        }
+                        runOnUiThread { logConsole(msg) }
+                        return true
+                    }
+
+                    override fun onShowFileChooser(
+                        webView: WebView?,
+                        filePathCallback: ValueCallback<Array<Uri>>?,
+                        fileChooserParams: FileChooserParams?
+                    ): Boolean {
+                        this@MainActivity.filePathCallback?.onReceiveValue(null)
+                        this@MainActivity.filePathCallback = filePathCallback
+                        return try {
+                            val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                            }
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, REQ_FILE_CHOOSER)
+                            true
+                        } catch (_: Exception) {
+                            this@MainActivity.filePathCallback = null
+                            false
                         }
                     }
                 }
-
-                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                    runOnUiThread {
-                        logConsole("WebView renderer crashed — triggering auto-rollback")
-                        rollbackFromWatchdog()
-                    }
-                    return true
-                }
             }
-            webChromeClient = object : WebChromeClient() {
-                override fun onPermissionRequest(request: PermissionRequest) {
-                    runOnUiThread { request.grant(request.resources) }
-                }
 
-                override fun onConsoleMessage(cm: ConsoleMessage): Boolean {
-                    val msg = "[${cm.messageLevel()}] L${cm.lineNumber()}: ${cm.message()}"
-                    if (bootPending && cm.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                        bootFatalErrors++
-                    }
-                    runOnUiThread { logConsole(msg) }
-                    return true
-                }
+            bridge = VALBridge(
+                context = this,
+                brain = brain,
+                db = db,
+                wsManager = wsManager,
+                voiceEngine = voiceEngine,
+                radarEngine = radarEngine,
+                screenVision = screenVision,
+                alarmScheduler = alarmScheduler,
+                overlayManager = overlayManager,
+                sensorEngine = sensorEngine,
+                onApplyLiveHtml = { code -> applyLiveHtmlInternal(code) },
+                onBootOk = { confirmBootOk() },
+                onEvalJs = { js -> evalJs(js) },
+                onDispatchEvent = { ev, payload -> dispatchEvent(ev, payload) },
+                onAgentAction = { action, tabId, payload -> handleAgentAction(action, tabId, payload) },
+                onRequestScreenCapture = { requestScreenCaptureInternal() },
+                onAuthenticate = { title, subtitle -> authenticateInternal(title, subtitle) },
+                onGetLastShare = { lastSharedJson }
+            )
 
-                override fun onShowFileChooser(
-                    webView: WebView?,
-                    filePathCallback: ValueCallback<Array<Uri>>?,
-                    fileChooserParams: FileChooserParams?
-                ): Boolean {
-                    this@MainActivity.filePathCallback?.onReceiveValue(null)
-                    this@MainActivity.filePathCallback = filePathCallback
-                    return try {
-                        val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "*/*"
-                        }
-                        @Suppress("DEPRECATION")
-                        startActivityForResult(intent, REQ_FILE_CHOOSER)
-                        true
-                    } catch (_: Exception) {
-                        this@MainActivity.filePathCallback = null
-                        false
-                    }
-                }
+            webView.addJavascriptInterface(bridge, "VAL")
+            webView.addJavascriptInterface(ContinuousVaultBridge(), "VAL_REC")
+
+            root.addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+
+            // 2. Multi-Tab Floating / Headless Web Agent Layer
+            agentLayer = FrameLayout(this)
+            root.addView(
+                agentLayer,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+
+            // 3. Crash-Proof Native Code Drawer
+            drawerLayout = buildCodeDrawer()
+            drawerLayout.visibility = View.GONE
+            root.addView(
+                drawerLayout,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+
+            // 4. Top-Right </> Floating Button
+            fabBtn = TextView(this).apply {
+                text = "</>"
+                setTextColor(Color.parseColor("#00E5FF"))
+                textSize = 14f
+                typeface = Typeface.MONOSPACE
+                setBackgroundColor(Color.parseColor("#AA0B1320"))
+                setPadding(24, 14, 24, 14)
+                setOnClickListener { openDrawer() }
             }
+            val fabParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = 28
+                rightMargin = 28
+            }
+            root.addView(fabBtn, fabParams)
+
+            setContentView(root)
+
+            // Safe post-attach fullscreen, permissions, HTML load & delayed CoreService
+            window.decorView.post { runCatching { enableImmersiveFullscreen() } }
+            runCatching { requestBasicPermissions() }
+            loadCurrentLiveHtml()
+
+            val crashFile = File(filesDir, "last_crash.txt")
+            if (crashFile.exists() && crashFile.length() > 0) {
+                logConsole("PREV CRASH:\n" + crashFile.readText().take(400))
+            }
+
+            mainHandler.postDelayed({ startCoreServiceSafe() }, 1200L)
+        } catch (t: Throwable) {
+            saveCrashText(t)
+            showCrashScreen(t)
         }
+    }
 
-        bridge = VALBridge(
-            context = this,
-            brain = brain,
-            db = db,
-            wsManager = wsManager,
-            voiceEngine = voiceEngine,
-            radarEngine = radarEngine,
-            screenVision = screenVision,
-            alarmScheduler = alarmScheduler,
-            overlayManager = overlayManager,
-            sensorEngine = sensorEngine,
-            onApplyLiveHtml = { code -> applyLiveHtmlInternal(code) },
-            onBootOk = { confirmBootOk() },
-            onEvalJs = { js -> evalJs(js) },
-            onDispatchEvent = { ev, payload -> dispatchEvent(ev, payload) },
-            onAgentAction = { action, tabId, payload -> handleAgentAction(action, tabId, payload) },
-            onRequestScreenCapture = { requestScreenCaptureInternal() },
-            onAuthenticate = { title, subtitle -> authenticateInternal(title, subtitle) },
-            onGetLastShare = { lastSharedJson }
-        )
+    private fun installCrashLogger() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            saveCrashText(throwable)
+            prev?.uncaughtException(thread, throwable)
+        }
+    }
 
-        webView.addJavascriptInterface(bridge, "VAL")
-        webView.addJavascriptInterface(ContinuousVaultBridge(), "VAL_REC")
+    private fun saveCrashText(t: Throwable) {
+        runCatching {
+            val sw = StringWriter()
+            t.printStackTrace(PrintWriter(sw))
+            File(filesDir, "last_crash.txt").writeText(sw.toString())
+        }
+    }
 
-        root.addView(
-            webView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
+    private fun showCrashScreen(t: Throwable) {
+        val sw = StringWriter()
+        t.printStackTrace(PrintWriter(sw))
+        val trace = sw.toString()
 
-        // 2. Multi-Tab Floating / Headless Web Agent Layer
-        agentLayer = FrameLayout(this)
-        root.addView(
-            agentLayer,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        // 3. Crash-Proof Native Code Drawer
-        drawerLayout = buildCodeDrawer()
-        drawerLayout.visibility = View.GONE
-        root.addView(
-            drawerLayout,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        // 4. Top-Right </> Floating Button
-        fabBtn = TextView(this).apply {
-            text = "</>"
-            setTextColor(Color.parseColor("#00E5FF"))
-            textSize = 14f
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0F19"))
+            setPadding(32, 48, 32, 32)
+        }
+        val title = TextView(this).apply {
+            text = "VAL OS SAFE-BOOT CRASH REPORT"
+            setTextColor(Color.parseColor("#FF5252"))
+            textSize = 18f
             typeface = Typeface.MONOSPACE
-            setBackgroundColor(Color.parseColor("#AA0B1320"))
-            setPadding(24, 14, 24, 14)
-            setOnClickListener { openDrawer() }
         }
-        val fabParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.END
-        ).apply {
-            topMargin = 28
-            rightMargin = 28
+        val copyBtn = Button(this).apply {
+            text = "COPY ERROR"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#0284C7"))
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("VAL_CRASH", trace))
+                Toast.makeText(this@MainActivity, "Crash log copied!", Toast.LENGTH_SHORT).show()
+            }
         }
-        root.addView(fabBtn, fabParams)
-
+        val scroll = ScrollView(this)
+        val body = TextView(this).apply {
+            text = trace
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 20, 0, 20)
+        }
+        scroll.addView(body)
+        root.addView(title)
+        root.addView(copyBtn)
+        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
-        loadCurrentLiveHtml()
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        captureShareIntent(intent)
+        runCatching { captureShareIntent(intent) }
         if (lastSharedJson != "{}") {
             dispatchEvent("val:share", lastSharedJson)
         }
@@ -471,7 +546,7 @@ class MainActivity : Activity() {
         val ids = agentTabs.keys.toList()
         ids.forEach { id ->
             agentTabs.remove(id)?.let { wv ->
-                agentLayer.removeView(wv)
+                if (::agentLayer.isInitialized) agentLayer.removeView(wv)
                 runCatching { wv.stopLoading(); wv.destroy() }
             }
         }
@@ -586,6 +661,8 @@ class MainActivity : Activity() {
             val intent = Intent(this, VALCoreService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
             else startService(intent)
+        }.onFailure {
+            logConsole("CoreService skipped: ${it.message}")
         }
     }
 
@@ -734,6 +811,10 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "VAL OS Updated", Toast.LENGTH_SHORT).show()
             }
         })
+        bar.addView(mkBtn("CRASH LOG", "#7C2D12") {
+            val f = File(filesDir, "last_crash.txt")
+            codeEditor.setText(if (f.exists()) f.readText() else "No crash log recorded.")
+        })
         bar.addView(mkBtn("RESET", "#991B1B") {
             applyLiveHtmlInternal(defaultHtml)
             codeEditor.setText(defaultHtml)
@@ -764,7 +845,7 @@ class MainActivity : Activity() {
             textSize = 11f
             setPadding(14, 10, 14, 10)
             maxLines = 4
-            text = "VAL Microkernel v3.4 Console Ready"
+            text = "VAL Microkernel v3.4 Safe-Boot Console Ready"
         }
         container.addView(
             consoleText,
@@ -788,7 +869,7 @@ class MainActivity : Activity() {
     private fun closeDrawer() {
         drawerLayout.visibility = View.GONE
         fabBtn.visibility = View.VISIBLE
-        enableImmersiveFullscreen()
+        runCatching { enableImmersiveFullscreen() }
     }
 
     private fun performUndo() {
@@ -863,15 +944,15 @@ class MainActivity : Activity() {
         cancelBootWatchdog()
         runCatching { filePathCallback?.onReceiveValue(null); filePathCallback = null }
         runCatching { closeAllAgentTabs() }
-        runCatching { bridge.shutdown() }
-        runCatching { wsManager.closeAll() }
-        runCatching { voiceEngine.shutdown() }
-        runCatching { radarEngine.stopUdpListener() }
-        runCatching { screenVision.release() }
-        runCatching { sensorEngine.stopAll() }
-        runCatching { overlayManager.hide() }
-        runCatching { brain.unloadModel() }
-        runCatching { db.closeAll() }
+        if (::bridge.isInitialized) runCatching { bridge.shutdown() }
+        if (::wsManager.isInitialized) runCatching { wsManager.closeAll() }
+        if (::voiceEngine.isInitialized) runCatching { voiceEngine.shutdown() }
+        if (::radarEngine.isInitialized) runCatching { radarEngine.stopUdpListener() }
+        if (::screenVision.isInitialized) runCatching { screenVision.release() }
+        if (::sensorEngine.isInitialized) runCatching { sensorEngine.stopAll() }
+        if (::overlayManager.isInitialized) runCatching { overlayManager.hide() }
+        if (::brain.isInitialized) runCatching { brain.unloadModel() }
+        if (::db.isInitialized) runCatching { db.closeAll() }
         super.onDestroy()
     }
 }
