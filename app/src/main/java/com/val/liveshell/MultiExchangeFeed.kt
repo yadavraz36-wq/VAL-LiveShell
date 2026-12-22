@@ -28,8 +28,7 @@ import kotlin.math.sqrt
  * Public read-only WebSockets only (no API keys, no order execution).
  *
  * Emits a MarketSnapshot every 250ms (4 snapshots/sec) to listeners.
- * Verify Bybit allLiquidation `S` sign against aggr.trade on first live run
- * (marked VERIFY_BYBIT_LIQ_SIDE below).
+ * Includes automatic settle-venue fallback if primary venue has no live price.
  */
 class MultiExchangeFeed(
     private val listener: Listener
@@ -265,6 +264,7 @@ class MultiExchangeFeed(
         @Volatile var socket: WebSocket? = null
         @Volatile var connected: Boolean = false
         @Volatile var lastRecvElapsedMs: Long = 0L
+        @Volatile var lastTradeElapsedMs: Long = 0L
         @Volatile var minRawClockOffsetMs: Long = Long.MAX_VALUE
         @Volatile var lastAdjustedLagMs: Long = -1L
         @Volatile var reconnectAttempt: Int = 0
@@ -334,11 +334,13 @@ class MultiExchangeFeed(
     private var cvdTotal: Double = 0.0
     private var curCandle: Candle1s? = null
     private var prevCandle: Candle1s? = null
+    @Volatile private var activeSettleVenue: Venue = Venue.BINANCE_FUT
 
     fun isRunning(): Boolean = running.get()
 
     fun updateConfig(newConfig: FeedConfig) {
         config = newConfig
+        activeSettleVenue = newConfig.settleVenue
     }
 
     fun getConfig(): FeedConfig = config
@@ -396,6 +398,28 @@ class MultiExchangeFeed(
             prevCandle = null
             runtimes.values.forEach { it.cvd = 0.0 }
         }
+    }
+
+    private fun pickEffectiveSettleVenue(nowElapsed: Long, cfg: FeedConfig): Venue {
+        val preferred = runtimes.getValue(cfg.settleVenue)
+        val prefSil = if (preferred.lastTradeElapsedMs > 0L) nowElapsed - preferred.lastTradeElapsedMs else 99_999L
+        if (preferred.connected && preferred.lastPrice > 0.0 && prefSil <= cfg.maxSilenceMs * 2) {
+            return cfg.settleVenue
+        }
+        val fallbackOrder = listOf(cfg.settleVenue, Venue.BINANCE_SPOT, Venue.BYBIT_LIN, Venue.OKX_SWAP, Venue.BINANCE_FUT)
+            .distinct()
+        for (v in fallbackOrder) {
+            val rt = runtimes.getValue(v)
+            val sil = if (rt.lastTradeElapsedMs > 0L) nowElapsed - rt.lastTradeElapsedMs else 99_999L
+            if (rt.connected && rt.lastPrice > 0.0 && sil <= cfg.maxSilenceMs * 4) {
+                return v
+            }
+        }
+        for (v in fallbackOrder) {
+            val rt = runtimes.getValue(v)
+            if (rt.lastPrice > 0.0) return v
+        }
+        return cfg.settleVenue
     }
 
     private fun connectVenue(venue: Venue) {
@@ -606,8 +630,6 @@ class MultiExchangeFeed(
         val px = item.optString("p", item.optString("price")).toDoubleOrNull() ?: return
         val qty = item.optString("v", item.optString("size")).toDoubleOrNull() ?: return
         val side = item.optString("S", item.optString("side"))
-        // VERIFY_BYBIT_LIQ_SIDE: Bybit allLiquidation "S" vs liquidation "side"
-        // Cross-check first live liquidation print against aggr.trade tape.
         val isLongLiq = side.equals("Sell", ignoreCase = true)
         onLiquidation(Venue.BYBIT_LIN, px, px * qty, isLongLiq, nowElapsed)
     }
@@ -694,10 +716,10 @@ class MultiExchangeFeed(
         if (price <= 0.0 || qtyBtc <= 0.0) return
         val usd = price * qtyBtc
         val signedUsd = if (isBuy) usd else -usd
-        val settleVenue = config.settleVenue
 
         synchronized(lock) {
             rt.lastPrice = price
+            rt.lastTradeElapsedMs = nowElapsed
             rt.cvd += signedUsd
             cvdTotal += signedUsd
             trades.addLast(TradeRec(nowElapsed, venue, price, usd, isBuy))
@@ -706,7 +728,10 @@ class MultiExchangeFeed(
             cvdHistory.addLast(PointRec(nowElapsed, cvdTotal))
             trimHistory(cvdHistory, nowElapsed, HISTORY_RETENTION_MS)
 
-            if (venue == settleVenue) {
+            val effSettle = pickEffectiveSettleVenue(nowElapsed, config)
+            activeSettleVenue = effSettle
+
+            if (venue == effSettle) {
                 settlePxHistory.addLast(PointRec(nowElapsed, price))
                 trimHistory(settlePxHistory, nowElapsed, HISTORY_RETENTION_MS)
                 val secEpoch = nowWall / 1000L
@@ -927,6 +952,7 @@ class MultiExchangeFeed(
         val mv5: Double
         val mv10: Double
         val settlePx: Double
+        val effSettleVenue: Venue
         val primaryBook: BookSummary
         val cNow: Candle1s?
         val cPrev: Candle1s?
@@ -954,7 +980,9 @@ class MultiExchangeFeed(
                 if (rt.lastAdjustedLagMs > maxLag) maxLag = rt.lastAdjustedLagMs
             }
 
-            val settleRt = runtimes.getValue(cfg.settleVenue)
+            effSettleVenue = pickEffectiveSettleVenue(nowElapsed, cfg)
+            activeSettleVenue = effSettleVenue
+            val settleRt = runtimes.getValue(effSettleVenue)
             settlePx = settleRt.lastPrice
             primaryBook = summarizeBook(settleRt)
             cvdSnap = cvdTotal
@@ -1032,8 +1060,8 @@ class MultiExchangeFeed(
             (activePrices.maxOrNull() ?: 0.0) - (activePrices.minOrNull() ?: 0.0)
         } else 0.0
 
-        val settleRt = runtimes.getValue(cfg.settleVenue)
-        val settleSil = vSil[cfg.settleVenue.key] ?: 99_999L
+        val settleRt = runtimes.getValue(effSettleVenue)
+        val settleSil = vSil[effSettleVenue.key] ?: 99_999L
         val invalidReason = when {
             !settleRt.connected -> "SETTLE_DISCONNECTED"
             settlePx <= 0.0 -> "NO_SETTLE_PRICE"
@@ -1045,7 +1073,7 @@ class MultiExchangeFeed(
 
         return MarketSnapshot(
             tsMs = nowWall,
-            settleVenue = cfg.settleVenue.key,
+            settleVenue = effSettleVenue.key,
             settlePrice = settlePx,
             venuePrices = vPrices,
             venueConnected = vConn,
