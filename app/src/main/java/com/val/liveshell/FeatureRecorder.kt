@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
+import android.util.Base64
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -27,7 +28,8 @@ import kotlin.math.sqrt
  * VAL OS — predik-lab persistent microstructure recorder (SQLite WAL).
  * Stores 250ms snapshots in batched transactions, tracks rolling baseline
  * Z-scores (up to 10h warmup) to mark unusual moves/anomalies, auto-resolves
- * 10s post-anomaly price outcomes, and logs paper rounds for walk-forward review.
+ * 10s post-anomaly price outcomes, logs paper rounds with full breakdown/EV,
+ * and vaults forensic screenshot + JSON state sidecars for loss reviews.
  */
 class FeatureRecorder(
     private val context: Context
@@ -40,7 +42,11 @@ class FeatureRecorder(
         val poolDown: Double = 0.0,
         val roundId: String = "",
         val updatedWallMs: Long = 0L,
-        val updatedElapsedMs: Long = 0L
+        val updatedElapsedMs: Long = 0L,
+        val multUp: Double = 0.0,
+        val multDown: Double = 0.0,
+        val recentOutcomes: String = "",
+        val targetPrice: Double = 0.0
     ) {
         fun isFresh(nowElapsed: Long = SystemClock.elapsedRealtime(), maxAgeMs: Long = 2_500L): Boolean =
             price > 0.0 && updatedElapsedMs > 0L && (nowElapsed - updatedElapsedMs) <= maxAgeMs
@@ -80,14 +86,24 @@ class FeatureRecorder(
         val poolUp: Double,
         val poolDown: Double,
         val payoutMult: Double,
-        val featuresJson: String
+        val featuresJson: String,
+        val multUp: Double = 0.0,
+        val multDown: Double = 0.0,
+        val evUp: Double = 0.0,
+        val evDown: Double = 0.0,
+        val breakdownJson: String = "{}",
+        val snapshotPath: String = "",
+        val recentOutcomes: String = ""
     )
 
     private data class QueuedSnapshot(
         val snap: MultiExchangeFeed.MarketSnapshot,
         val event: RecorderEvent,
         val rawJson: String,
-        val triggerAnomaly: Boolean
+        val triggerAnomaly: Boolean,
+        val multUp: Double,
+        val multDown: Double,
+        val targetPrice: Double
     )
 
     private data class PendingAnomaly(
@@ -112,7 +128,6 @@ class FeatureRecorder(
                 val delta2 = value - mean
                 m2 += delta * delta2
             } else {
-                // Slow exponential drift once window reaches ~10h (4/sec * 36000)
                 val alpha = 1.0 / maxCount.toDouble()
                 val diff = value - mean
                 mean += alpha * diff
@@ -150,10 +165,31 @@ class FeatureRecorder(
         private const val SNAPSHOT_RETENTION_MS = 48L * 60L * 60L * 1000L
         private const val LONG_RETENTION_MS = 14L * 24L * 60L * 60L * 1000L
         private const val BASELINE_WARMUP_MS = 10L * 60L * 60L * 1000L
+        private const val MAX_FORENSIC_ITEMS = 200
         private val IST_TZ: TimeZone = TimeZone.getTimeZone("Asia/Kolkata")
 
         private fun safeNum(v: Double): Double = if (v.isFinite()) v else 0.0
         private fun round2(v: Double): Double = if (v.isFinite()) round(v * 100.0) / 100.0 else 0.0
+        private fun round4(v: Double): Double = if (v.isFinite()) round(v * 10_000.0) / 10_000.0 else 0.0
+
+        fun stripImageDataUrl(raw: String): Pair<String, String> {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("data:", ignoreCase = true)) {
+                val comma = trimmed.indexOf(',')
+                if (comma > 5) {
+                    val header = trimmed.substring(5, comma).lowercase()
+                    val mime = header.substringBefore(';').ifBlank { "image/jpeg" }
+                    return Pair(trimmed.substring(comma + 1).trim(), mime)
+                }
+            }
+            val mime = when {
+                trimmed.startsWith("/9j/") -> "image/jpeg"
+                trimmed.startsWith("iVBOR") -> "image/png"
+                trimmed.startsWith("UklGR") -> "image/webp"
+                else -> "image/jpeg"
+            }
+            return Pair(trimmed, mime)
+        }
     }
 
     private val started = AtomicBoolean(false)
@@ -179,6 +215,7 @@ class FeatureRecorder(
     @Volatile private var lastAnomalyTag: String = "NONE"
     @Volatile private var lastAnomalySummary: String = ""
     @Volatile private var lastAnomalyScore: Double = 0.0
+    @Volatile private var lastExtraConn: Int = 0
 
     private val writtenSnapshots = AtomicLong(0L)
     private val droppedSnapshots = AtomicLong(0L)
@@ -237,17 +274,26 @@ class FeatureRecorder(
 
     fun getDbFilePath(): String = dbFile?.absolutePath ?: ""
 
+    fun getSnapshotsDir(): File = resolveWritableSubDir("snapshots")
+
     fun updatePredikObservation(
         price: Double,
         phase: String,
         remainingMs: Long,
         poolUp: Double,
         poolDown: Double,
-        roundId: String
+        roundId: String,
+        multUp: Double = 0.0,
+        multDown: Double = 0.0,
+        recentOutcomes: String = "",
+        targetPrice: Double = 0.0
     ) {
         val cleanPx = if (price.isFinite() && price > 0.0) price else 0.0
         val cleanUp = if (poolUp.isFinite() && poolUp >= 0.0) poolUp else 0.0
         val cleanDn = if (poolDown.isFinite() && poolDown >= 0.0) poolDown else 0.0
+        val cleanMUp = if (multUp.isFinite() && multUp > 1.0) multUp else 0.0
+        val cleanMDn = if (multDown.isFinite() && multDown > 1.0) multDown else 0.0
+        val cleanTarget = if (targetPrice.isFinite() && targetPrice > 0.0) targetPrice else 0.0
         predikObs = PredikObs(
             price = cleanPx,
             phase = phase.ifBlank { "UNKNOWN" }.uppercase(),
@@ -256,7 +302,11 @@ class FeatureRecorder(
             poolDown = cleanDn,
             roundId = roundId,
             updatedWallMs = System.currentTimeMillis(),
-            updatedElapsedMs = SystemClock.elapsedRealtime()
+            updatedElapsedMs = SystemClock.elapsedRealtime(),
+            multUp = cleanMUp,
+            multDown = cleanMDn,
+            recentOutcomes = recentOutcomes.take(64),
+            targetPrice = cleanTarget
         )
     }
 
@@ -274,9 +324,14 @@ class FeatureRecorder(
         val predikPx = if (obsFresh) obs.price else 0.0
         val predikPhase = if (obsFresh) obs.phase else "UNKNOWN"
         val predikRem = if (obsFresh) obs.remainingMs else -1L
+        val predikMUp = if (obsFresh) obs.multUp else 0.0
+        val predikMDn = if (obsFresh) obs.multDown else 0.0
+        val predikTarget = if (obsFresh) obs.targetPrice else 0.0
         val predikGap = if (obsFresh && snap.settlePrice > 0.0) {
             safeNum(obs.price - snap.settlePrice)
         } else 0.0
+
+        lastExtraConn = snap.extraVenuesConnected
 
         val burstTotal = safeNum(snap.buyBurst1500 + snap.sellBurst1500)
         val liqTotal = safeNum(snap.liqLongUsd5s + snap.liqShortUsd5s)
@@ -374,6 +429,9 @@ class FeatureRecorder(
                 put("pGap", ev.predikGap)
                 put("pPhase", ev.predikPhase)
                 put("pRem", ev.predikRemMs)
+                if (predikMUp > 1.0) put("mUp", round2(predikMUp))
+                if (predikMDn > 1.0) put("mDn", round2(predikMDn))
+                if (predikTarget > 0.0) put("pTgt", round2(predikTarget))
                 put("wknd", if (ev.isWeekend) 1 else 0)
                 put("istH", ev.istHour)
                 put("anomS", ev.anomalyScore)
@@ -388,7 +446,9 @@ class FeatureRecorder(
                 snapshotQueue.removeFirst()
                 droppedSnapshots.incrementAndGet()
             }
-            snapshotQueue.addLast(QueuedSnapshot(snap, ev, rawJson, shouldInsertAnomaly))
+            snapshotQueue.addLast(
+                QueuedSnapshot(snap, ev, rawJson, shouldInsertAnomaly, predikMUp, predikMDn, predikTarget)
+            )
         }
 
         return ev
@@ -399,6 +459,206 @@ class FeatureRecorder(
             roundQueue.addLast(record)
         }
         roundsLoggedSession.incrementAndGet()
+    }
+
+    /**
+     * Saves a forensic screenshot (optional PNG/JPEG Base64) + JSON state sidecar
+     * to Documents/VAL_OS/snapshots/ and indexes it in the SQLite `forensics` table.
+     */
+    fun saveForensicSnapshot(
+        roundId: String,
+        eventType: String,
+        imageBase64: String,
+        stateJson: String,
+        summary: String = "",
+        actualDir: String = "",
+        signalDir: String = "",
+        isWin: Int = -1
+    ): JSONObject {
+        val nowWall = System.currentTimeMillis()
+        val dir = getSnapshotsDir()
+        val safeRound = roundId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(40).ifBlank { "manual" }
+        val safeEvt = eventType.uppercase().replace(Regex("[^A-Z0-9_-]"), "_").take(16).ifBlank { "SNAP" }
+        val stem = "${nowWall}_${safeEvt}_${safeRound}"
+
+        var imgPath = ""
+        var mimeType = ""
+        if (imageBase64.isNotBlank()) {
+            try {
+                val (cleanB64, mime) = stripImageDataUrl(imageBase64)
+                val bytes = Base64.decode(cleanB64, Base64.DEFAULT)
+                if (bytes.isNotEmpty()) {
+                    val ext = when (mime) {
+                        "image/png" -> "png"
+                        "image/webp" -> "webp"
+                        else -> "jpg"
+                    }
+                    val imgFile = File(dir, "$stem.$ext")
+                    imgFile.writeBytes(bytes)
+                    imgPath = imgFile.absolutePath
+                    mimeType = mime
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "saveForensicSnapshot image write failed", t)
+            }
+        }
+
+        var jsonPath = ""
+        try {
+            val sidecar = JSONObject().apply {
+                put("ts", nowWall)
+                put("roundId", roundId)
+                put("eventType", safeEvt)
+                put("summary", summary.take(400))
+                put("actualDir", actualDir)
+                put("signalDir", signalDir)
+                put("isWin", isWin)
+                put("imgPath", imgPath)
+                put("mimeType", mimeType)
+                val stateObj = runCatching { JSONObject(stateJson) }.getOrNull()
+                if (stateObj != null) put("state", stateObj) else put("stateRaw", stateJson.take(4000))
+            }
+            val jf = File(dir, "$stem.json")
+            jf.writeText(sidecar.toString(2), Charsets.UTF_8)
+            jsonPath = jf.absolutePath
+        } catch (t: Throwable) {
+            Log.w(TAG, "saveForensicSnapshot json write failed", t)
+        }
+
+        synchronized(dbLock) {
+            val database = db
+            if (database != null) {
+                try {
+                    val cv = ContentValues().apply {
+                        put("round_id", roundId)
+                        put("ts_ms", nowWall)
+                        put("event_type", safeEvt)
+                        put("img_path", imgPath)
+                        put("mime_type", mimeType)
+                        put("json_path", jsonPath)
+                        put("summary", summary.take(400))
+                        put("actual_dir", actualDir)
+                        put("signal_dir", signalDir)
+                        put("is_win", isWin)
+                    }
+                    database.insert("forensics", null, cv)
+                    if (imgPath.isNotEmpty() && roundId.isNotBlank()) {
+                        val rv = ContentValues().apply { put("snapshot_path", imgPath) }
+                        database.update("rounds", rv, "round_id = ?", arrayOf(roundId))
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "forensics db insert failed", t)
+                }
+            }
+        }
+
+        pruneForensicFilesLocked(dir)
+
+        return JSONObject().apply {
+            put("ok", imgPath.isNotEmpty() || jsonPath.isNotEmpty())
+            put("roundId", roundId)
+            put("eventType", safeEvt)
+            put("imgPath", imgPath)
+            put("mimeType", mimeType)
+            put("jsonPath", jsonPath)
+            put("ts", nowWall)
+        }
+    }
+
+    fun attachSnapshotToRound(roundId: String, imgPath: String) {
+        if (roundId.isBlank() || imgPath.isBlank()) return
+        val exec = executor ?: return
+        exec.execute {
+            synchronized(dbLock) {
+                val database = db ?: return@execute
+                try {
+                    val cv = ContentValues().apply { put("snapshot_path", imgPath) }
+                    database.update("rounds", cv, "round_id = ?", arrayOf(roundId))
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    fun getRecentForensicsJson(limit: Int = 30): JSONArray {
+        val out = JSONArray()
+        val safeLim = limit.coerceIn(1, 200)
+        synchronized(dbLock) {
+            val database = db ?: return out
+            try {
+                database.rawQuery(
+                    "SELECT id, round_id, ts_ms, event_type, img_path, mime_type, json_path, " +
+                        "summary, actual_dir, signal_dir, is_win FROM forensics ORDER BY ts_ms DESC LIMIT ?",
+                    arrayOf(safeLim.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out.put(JSONObject().apply {
+                            put("id", c.getLong(0))
+                            put("roundId", c.getString(1) ?: "")
+                            put("ts", c.getLong(2))
+                            put("eventType", c.getString(3) ?: "")
+                            put("imgPath", c.getString(4) ?: "")
+                            put("mimeType", c.getString(5) ?: "")
+                            put("jsonPath", c.getString(6) ?: "")
+                            put("summary", c.getString(7) ?: "")
+                            put("actualDir", c.getString(8) ?: "")
+                            put("signalDir", c.getString(9) ?: "")
+                            put("isWin", c.getInt(10))
+                        })
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "getRecentForensicsJson failed", t)
+            }
+        }
+        return out
+    }
+
+    fun getLatestLossSnapshot(includeImageBase64: Boolean = false): JSONObject? {
+        synchronized(dbLock) {
+            val database = db ?: return null
+            try {
+                database.rawQuery(
+                    "SELECT id, round_id, ts_ms, event_type, img_path, mime_type, json_path, " +
+                        "summary, actual_dir, signal_dir, is_win FROM forensics " +
+                        "WHERE event_type = 'LOSS' OR is_win = 0 ORDER BY ts_ms DESC LIMIT 1",
+                    null
+                ).use { c ->
+                    if (!c.moveToFirst()) return null
+                    val imgPath = c.getString(4) ?: ""
+                    val mime = c.getString(5) ?: ""
+                    val jsonPath = c.getString(6) ?: ""
+                    return JSONObject().apply {
+                        put("id", c.getLong(0))
+                        put("roundId", c.getString(1) ?: "")
+                        put("ts", c.getLong(2))
+                        put("eventType", c.getString(3) ?: "")
+                        put("imgPath", imgPath)
+                        put("mimeType", mime)
+                        put("jsonPath", jsonPath)
+                        put("summary", c.getString(7) ?: "")
+                        put("actualDir", c.getString(8) ?: "")
+                        put("signalDir", c.getString(9) ?: "")
+                        put("isWin", c.getInt(10))
+                        if (includeImageBase64 && imgPath.isNotEmpty()) {
+                            val f = File(imgPath)
+                            if (f.exists() && f.isFile && f.length() <= 3_500_000L) {
+                                put("imageBase64", Base64.encodeToString(f.readBytes(), Base64.NO_WRAP))
+                            }
+                        }
+                        if (jsonPath.isNotEmpty()) {
+                            val jf = File(jsonPath)
+                            if (jf.exists() && jf.isFile && jf.length() <= 120_000L) {
+                                put("sidecarText", jf.readText(Charsets.UTF_8))
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "getLatestLossSnapshot failed", t)
+                return null
+            }
+        }
     }
 
     fun setMeta(key: String, value: String) {
@@ -429,7 +689,9 @@ class FeatureRecorder(
                     "SELECT round_id, start_ts, lock_ts, settle_ts, source, is_weekend, ist_hour, " +
                         "lock_px, predik_lock_px, settle_px, predik_settle_px, actual_dir, feed_valid, " +
                         "signal_dir, signal_score, signal_reason, formula_id, is_win, pool_up, pool_down, " +
-                        "payout_mult, features_json FROM rounds ORDER BY lock_ts DESC LIMIT ?",
+                        "payout_mult, features_json, mult_up, mult_down, ev_up, ev_down, " +
+                        "breakdown_json, snapshot_path, recent_outcomes " +
+                        "FROM rounds ORDER BY lock_ts DESC LIMIT ?",
                     arrayOf(safeLim.toString())
                 ).use { c ->
                     while (c.moveToNext()) {
@@ -456,6 +718,13 @@ class FeatureRecorder(
                             put("poolDown", round2(c.getDouble(19)))
                             put("payoutMult", round2(c.getDouble(20)))
                             put("featuresJson", c.getString(21) ?: "{}")
+                            put("multUp", round2(c.getDouble(22)))
+                            put("multDown", round2(c.getDouble(23)))
+                            put("evUp", round4(c.getDouble(24)))
+                            put("evDown", round4(c.getDouble(25)))
+                            put("breakdownJson", c.getString(26) ?: "{}")
+                            put("snapshotPath", c.getString(27) ?: "")
+                            put("recentOutcomes", c.getString(28) ?: "")
                         })
                     }
                 }
@@ -533,11 +802,13 @@ class FeatureRecorder(
         val snapTotal: Long
         val anomTotal: Long
         val roundTotal: Long
+        val forensicTotal: Long
         synchronized(dbLock) {
             val database = db
             snapTotal = if (database != null) countTable(database, "snapshots") else 0L
             anomTotal = if (database != null) countTable(database, "anomalies") else 0L
             roundTotal = if (database != null) countTable(database, "rounds") else 0L
+            forensicTotal = if (database != null) countTable(database, "forensics") else 0L
         }
         val bCount: Long
         val bMean: Double
@@ -554,10 +825,13 @@ class FeatureRecorder(
         val obs = predikObs
         return JSONObject().apply {
             put("dbPath", getDbFilePath())
+            put("snapshotsDir", getSnapshotsDir().absolutePath)
             put("dbSizeMb", round2(getDatabaseSizeMb()))
             put("snapshotsDb", snapTotal)
             put("anomaliesDb", anomTotal)
             put("roundsDb", roundTotal)
+            put("forensicsDb", forensicTotal)
+            put("extraConn", lastExtraConn)
             put("writtenSession", writtenSnapshots.get())
             put("droppedSession", droppedSnapshots.get())
             put("anomaliesSession", anomalyCountSession.get())
@@ -572,10 +846,14 @@ class FeatureRecorder(
             put("pullMean", pMean)
             put("predikFresh", obs.isFresh())
             put("predikPx", round2(obs.price))
+            put("predikTargetPx", round2(obs.targetPrice))
             put("predikPhase", obs.phase)
             put("predikRemMs", obs.remainingMs)
             put("predikPoolUp", round2(obs.poolUp))
             put("predikPoolDown", round2(obs.poolDown))
+            put("predikMultUp", round2(obs.multUp))
+            put("predikMultDown", round2(obs.multDown))
+            put("predikRecent", obs.recentOutcomes)
         }
     }
 
@@ -642,7 +920,15 @@ class FeatureRecorder(
                     ask_wall_usd REAL,
                     anomaly_score REAL,
                     anomaly_tag TEXT,
-                    raw_json TEXT
+                    raw_json TEXT,
+                    add_b REAL DEFAULT 0,
+                    add_a REAL DEFAULT 0,
+                    fill_b REAL DEFAULT 0,
+                    fill_a REAL DEFAULT 0,
+                    mult_up REAL DEFAULT 0,
+                    mult_down REAL DEFAULT 0,
+                    target_px REAL DEFAULT 0,
+                    extra_conn INTEGER DEFAULT 0
                 )
                 """.trimIndent()
             )
@@ -688,7 +974,31 @@ class FeatureRecorder(
                     pool_up REAL,
                     pool_down REAL,
                     payout_mult REAL,
-                    features_json TEXT
+                    features_json TEXT,
+                    mult_up REAL DEFAULT 0,
+                    mult_down REAL DEFAULT 0,
+                    ev_up REAL DEFAULT 0,
+                    ev_down REAL DEFAULT 0,
+                    breakdown_json TEXT DEFAULT '{}',
+                    snapshot_path TEXT DEFAULT '',
+                    recent_outcomes TEXT DEFAULT ''
+                )
+                """.trimIndent()
+            )
+            database.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS forensics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    round_id TEXT,
+                    ts_ms INTEGER,
+                    event_type TEXT,
+                    img_path TEXT,
+                    mime_type TEXT,
+                    json_path TEXT,
+                    summary TEXT,
+                    actual_dir TEXT,
+                    signal_dir TEXT,
+                    is_win INTEGER
                 )
                 """.trimIndent()
             )
@@ -700,10 +1010,41 @@ class FeatureRecorder(
                 )
                 """.trimIndent()
             )
+
+            // Safe upgrade migrations for existing predik_lab.db
+            ensureColumns(
+                database,
+                "snapshots",
+                listOf(
+                    "add_b" to "REAL DEFAULT 0",
+                    "add_a" to "REAL DEFAULT 0",
+                    "fill_b" to "REAL DEFAULT 0",
+                    "fill_a" to "REAL DEFAULT 0",
+                    "mult_up" to "REAL DEFAULT 0",
+                    "mult_down" to "REAL DEFAULT 0",
+                    "target_px" to "REAL DEFAULT 0",
+                    "extra_conn" to "INTEGER DEFAULT 0"
+                )
+            )
+            ensureColumns(
+                database,
+                "rounds",
+                listOf(
+                    "mult_up" to "REAL DEFAULT 0",
+                    "mult_down" to "REAL DEFAULT 0",
+                    "ev_up" to "REAL DEFAULT 0",
+                    "ev_down" to "REAL DEFAULT 0",
+                    "breakdown_json" to "TEXT DEFAULT '{}'",
+                    "snapshot_path" to "TEXT DEFAULT ''",
+                    "recent_outcomes" to "TEXT DEFAULT ''"
+                )
+            )
+
             database.execSQL("CREATE INDEX IF NOT EXISTS idx_snap_ts ON snapshots(ts_ms)")
             database.execSQL("CREATE INDEX IF NOT EXISTS idx_anom_ts ON anomalies(ts_ms)")
             database.execSQL("CREATE INDEX IF NOT EXISTS idx_anom_res ON anomalies(resolved, ts_ms)")
             database.execSQL("CREATE INDEX IF NOT EXISTS idx_round_ts ON rounds(lock_ts)")
+            database.execSQL("CREATE INDEX IF NOT EXISTS idx_forensic_ts ON forensics(ts_ms)")
 
             db = database
             dbFile = target
@@ -711,7 +1052,31 @@ class FeatureRecorder(
         }
     }
 
-    private fun resolveWritableDbFile(): File {
+    private fun ensureColumns(database: SQLiteDatabase, table: String, cols: List<Pair<String, String>>) {
+        val existing = HashSet<String>()
+        try {
+            database.rawQuery("PRAGMA table_info($table)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0) existing.add(c.getString(nameIdx) ?: "")
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "PRAGMA table_info failed: $table", t)
+            return
+        }
+        for ((col, def) in cols) {
+            if (!existing.contains(col)) {
+                try {
+                    database.execSQL("ALTER TABLE $table ADD COLUMN $col $def")
+                } catch (t: Throwable) {
+                    Log.w(TAG, "ALTER TABLE $table ADD $col failed", t)
+                }
+            }
+        }
+    }
+
+    private fun resolveWritableSubDir(sub: String): File {
         val canTryExternal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
@@ -719,20 +1084,41 @@ class FeatureRecorder(
         }
         if (canTryExternal) {
             try {
-                val extDir = File(Environment.getExternalStorageDirectory(), "Documents/VAL_OS/db")
+                val extDir = File(Environment.getExternalStorageDirectory(), "Documents/VAL_OS/$sub")
                 if ((extDir.exists() || extDir.mkdirs()) && extDir.isDirectory) {
                     val probe = File(extDir, ".write_probe")
                     if (probe.createNewFile() || probe.exists()) {
                         probe.delete()
-                        return File(extDir, DB_FILE_NAME)
+                        return extDir
                     }
                 }
             } catch (_: Throwable) {
             }
         }
-        val internal = context.getDatabasePath(DB_FILE_NAME)
-        internal.parentFile?.mkdirs()
-        return internal
+        return File(context.filesDir, sub).apply { mkdirs() }
+    }
+
+    private fun resolveWritableDbFile(): File {
+        val dir = resolveWritableSubDir("db")
+        return File(dir, DB_FILE_NAME)
+    }
+
+    private fun pruneForensicFilesLocked(dir: File) {
+        try {
+            val jsons = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }
+                ?.sortedByDescending { it.lastModified() } ?: return
+            if (jsons.size <= MAX_FORENSIC_ITEMS) return
+            for (i in MAX_FORENSIC_ITEMS until jsons.size) {
+                val jf = jsons[i]
+                val stem = jf.name.removeSuffix(".json")
+                jf.delete()
+                listOf("png", "jpg", "webp").forEach { ext ->
+                    val img = File(dir, "$stem.$ext")
+                    if (img.exists()) img.delete()
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun warmupBaseline() {
@@ -834,6 +1220,14 @@ class FeatureRecorder(
                         put("anomaly_score", safeNum(e.anomalyScore))
                         put("anomaly_tag", e.anomalyTag)
                         put("raw_json", q.rawJson)
+                        put("add_b", safeNum(s.wallAddedBidUsd2s))
+                        put("add_a", safeNum(s.wallAddedAskUsd2s))
+                        put("fill_b", safeNum(s.wallFilledBidUsd2s))
+                        put("fill_a", safeNum(s.wallFilledAskUsd2s))
+                        put("mult_up", safeNum(q.multUp))
+                        put("mult_down", safeNum(q.multDown))
+                        put("target_px", safeNum(q.targetPrice))
+                        put("extra_conn", s.extraVenuesConnected)
                     }
                     database.insertWithOnConflict("snapshots", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
 
@@ -899,6 +1293,13 @@ class FeatureRecorder(
                         put("pool_down", safeNum(r.poolDown))
                         put("payout_mult", safeNum(r.payoutMult))
                         put("features_json", r.featuresJson)
+                        put("mult_up", safeNum(r.multUp))
+                        put("mult_down", safeNum(r.multDown))
+                        put("ev_up", safeNum(r.evUp))
+                        put("ev_down", safeNum(r.evDown))
+                        put("breakdown_json", r.breakdownJson)
+                        put("snapshot_path", r.snapshotPath)
+                        put("recent_outcomes", r.recentOutcomes)
                     }
                     database.insertWithOnConflict("rounds", null, rv, SQLiteDatabase.CONFLICT_REPLACE)
                 }
@@ -932,11 +1333,17 @@ class FeatureRecorder(
                     "lock_ts < ?",
                     arrayOf((now - LONG_RETENTION_MS).toString())
                 )
+                database.delete(
+                    "forensics",
+                    "ts_ms < ?",
+                    arrayOf((now - LONG_RETENTION_MS).toString())
+                )
                 database.setTransactionSuccessful()
             } finally {
                 database.endTransaction()
             }
         }
+        pruneForensicFilesLocked(getSnapshotsDir())
     }
 
     private fun execPragma(database: SQLiteDatabase, sql: String) {
