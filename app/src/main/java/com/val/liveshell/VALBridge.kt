@@ -64,12 +64,26 @@ class VALBridge(
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    private val captureProvider: () -> String = {
+        if (screenVision.isReady()) {
+            runCatching { screenVision.captureBase64(0f, 0f, 1f, 1f, 70) }.getOrDefault("")
+        } else {
+            ""
+        }
+    }
+
+    private val geminiResultHandler: (String) -> Unit = { payload ->
+        onDispatchEvent("val:gemini_command", payload)
+    }
+
     init {
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = Locale("hi", "IN")
             }
         }
+        VALCoreService.screenCaptureProvider = captureProvider
+        VALCoreService.onGeminiCommandResult = geminiResultHandler
     }
 
     private fun getModulesDir(): File {
@@ -107,12 +121,48 @@ class VALBridge(
     fun getBrainStatus(): String = brain.getBrainStatus()
 
     @JavascriptInterface
+    fun isBrainReady(): Boolean = brain.isReady()
+
+    @JavascriptInterface
+    fun getBrainLogs(maxLines: Int): String = brain.getLastLogs(maxLines)
+
+    @JavascriptInterface
+    fun touchBrain(autoSleepMin: Int): Boolean {
+        brain.touchActivity(autoSleepMin)
+        return true
+    }
+
+    @JavascriptInterface
     fun loadModel(filename: String, ctxSize: Int, threads: Int, autoSleepMin: Int): String {
         return brain.loadModel(filename, ctxSize, threads, autoSleepMin)
     }
 
     @JavascriptInterface
     fun unloadModel(): String = brain.unloadModel()
+
+    @JavascriptInterface
+    fun askLocalBrain(
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        temperature: Double
+    ): String {
+        return brain.askLocal(systemPrompt, userPrompt, maxTokens, temperature)
+    }
+
+    @JavascriptInterface
+    fun askLocalBrainAsync(
+        reqId: String,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        temperature: Double
+    ): String {
+        brain.askLocalAsync(reqId, systemPrompt, userPrompt, maxTokens, temperature) { resJson ->
+            onDispatchEvent("val:local_brain_result", resJson)
+        }
+        return "STARTED"
+    }
 
     @JavascriptInterface
     fun downloadModel(url: String, filename: String): String {
@@ -150,6 +200,33 @@ class VALBridge(
 
     @JavascriptInterface
     fun dumpUiTree(maxNodes: Int): String = VALAccessibilityService.instance?.dumpUiTree(maxNodes) ?: "[]"
+
+    @JavascriptInterface
+    fun tapNodeByText(query: String, exact: Boolean): Boolean {
+        return VALAccessibilityService.instance?.tapNodeByText(query, exact) ?: false
+    }
+
+    @JavascriptInterface
+    fun predikScanScreenNow(allowSelf: Boolean): String {
+        return VALAccessibilityService.instance?.scanPredikNow(allowSelf)
+            ?: """{"detected":false,"error":"ACCESSIBILITY_OFF"}"""
+    }
+
+    @JavascriptInterface
+    fun predikGetLastDomState(): String {
+        return VALAccessibilityService.instance?.getLastPredikStateJson() ?: "{}"
+    }
+
+    @JavascriptInterface
+    fun predikSetAutoObserve(enabled: Boolean): String {
+        return VALCoreService.setAccessibilityObserveEnabled(enabled)
+    }
+
+    @JavascriptInterface
+    fun predikIsAutoObserveEnabled(): Boolean = VALAccessibilityService.isAutoObserveEnabled()
+
+    @JavascriptInterface
+    fun predikAddObservedPackage(pkg: String): String = VALCoreService.addObservedPackage(pkg)
 
     // ==================== 5. NOTIFICATION BRAIN ====================
     @JavascriptInterface
@@ -642,12 +719,14 @@ class VALBridge(
             put("predikLab", VALCoreService.predikLabEnabled)
             put("predikFeedRunning", VALCoreService.predikFeedRunning)
             put("predikFeedValid", VALCoreService.lastFeedValid)
+            put("predikExtraVenues", VALCoreService.lastExtraVenuesConnected)
             put("settlePx", VALCoreService.lastSettlePrice)
             put("accessibility", VALAccessibilityService.instance != null)
             put("notifications", VALNotificationService.instance != null)
             put("overlay", overlayManager.isShowing())
             put("screenVision", screenVision.isReady())
             put("modelRunning", brainObj.optBoolean("running", false))
+            put("modelReady", brainObj.optBoolean("ready", false))
             put("model", brainObj.optString("model", ""))
         }.toString()
     }
@@ -692,9 +771,21 @@ class VALBridge(
         cm.setPrimaryClip(ClipData.newPlainText("VAL", text))
     }
 
-    // ==================== 19. PREDIK-LAB (PAPER OBSERVATION ENGINE) ====================
+    // ==================== 19. PREDIK-LAB v3.5 (PAPER OBSERVATION + GEMINI + HOT MODULES) ====================
     @JavascriptInterface
     fun predikGetStatus(): String = VALCoreService.getPredikStatusJson()
+
+    @JavascriptInterface
+    fun predikGetChartAndTape(
+        max1s: Int,
+        max5s: Int,
+        maxTape: Int,
+        maxLiqs: Int,
+        minTapeUsd: Double,
+        minLiqUsd: Double
+    ): String {
+        return VALCoreService.getPredikChartJson(max1s, max5s, maxTape, maxLiqs, minTapeUsd, minLiqUsd)
+    }
 
     @JavascriptInterface
     fun predikGetRounds(limit: Int): String = VALCoreService.getPredikRoundsJson(limit.coerceIn(1, 500))
@@ -706,6 +797,9 @@ class VALBridge(
     fun predikGetSnapshots(limit: Int): String = VALCoreService.getPredikSnapshotsJson(limit.coerceIn(1, 400))
 
     @JavascriptInterface
+    fun predikGetForensics(limit: Int): String = VALCoreService.getPredikForensicsJson(limit.coerceIn(1, 200))
+
+    @JavascriptInterface
     fun predikGetFormula(): String = VALCoreService.getActiveFormulaJson()
 
     @JavascriptInterface
@@ -713,6 +807,9 @@ class VALBridge(
 
     @JavascriptInterface
     fun predikReloadFormula(): String = VALCoreService.reloadFormulaFromDisk()
+
+    @JavascriptInterface
+    fun predikRollbackFormula(): String = VALCoreService.rollbackFormula()
 
     @JavascriptInterface
     fun predikPromoteCandidate(formulaId: String): String = VALCoreService.promoteFormulaCandidate(formulaId)
@@ -729,6 +826,62 @@ class VALBridge(
     fun predikTriggerGeminiReview(): String = VALCoreService.triggerGeminiReview()
 
     @JavascriptInterface
+    fun predikTriggerGeminiReviewWithSnap(attachLossSnapBase64: String): String {
+        return VALCoreService.triggerGeminiReviewWithSnap(attachLossSnapBase64)
+    }
+
+    @JavascriptInterface
+    fun predikAskGemini(prompt: String, imageBase64: String, attachLatestLossSnap: Boolean): String {
+        return VALCoreService.askGeminiCommand(prompt, imageBase64, attachLatestLossSnap)
+    }
+
+    @JavascriptInterface
+    fun predikApplyLastGeminiAction(): String = VALCoreService.applyLastGeminiAction()
+
+    @JavascriptInterface
+    fun predikDismissLastGeminiAction(): String = VALCoreService.dismissLastGeminiAction()
+
+    @JavascriptInterface
+    fun predikListHotModules(): String = VALCoreService.listHotModulesJson()
+
+    @JavascriptInterface
+    fun predikReadHotModule(name: String): String = VALCoreService.readHotModule(name)
+
+    @JavascriptInterface
+    fun predikSaveHotModule(name: String, content: String): String {
+        return VALCoreService.saveHotModule(name, content)
+    }
+
+    @JavascriptInterface
+    fun predikRollbackHotModule(name: String): String = VALCoreService.rollbackHotModule(name)
+
+    @JavascriptInterface
+    fun predikGetUiCards(): String = VALCoreService.getUiCardsJson()
+
+    @JavascriptInterface
+    fun predikSaveForensicSnapshot(
+        roundId: String,
+        eventType: String,
+        imageBase64: String,
+        summary: String,
+        actualDir: String,
+        signalDir: String,
+        isWin: Int,
+        useScreenCaptureIfEmpty: Boolean
+    ): String {
+        return VALCoreService.saveForensicSnapshot(
+            roundId = roundId,
+            eventType = eventType,
+            imageBase64 = imageBase64,
+            summary = summary,
+            actualDir = actualDir,
+            signalDir = signalDir,
+            isWin = isWin,
+            useScreenCaptureIfEmpty = useScreenCaptureIfEmpty
+        )
+    }
+
+    @JavascriptInterface
     fun predikUpdateObservation(
         price: Double,
         phase: String,
@@ -742,7 +895,50 @@ class VALBridge(
     }
 
     @JavascriptInterface
+    fun predikUpdateObservationFull(
+        price: Double,
+        phase: String,
+        remainingMs: Long,
+        poolUp: Double,
+        poolDown: Double,
+        roundId: String,
+        multUp: Double,
+        multDown: Double,
+        recentOutcomes: String,
+        targetPrice: Double
+    ): Boolean {
+        VALCoreService.updatePredikObservationFull(
+            price = price,
+            phase = phase,
+            remainingMs = remainingMs,
+            poolUp = poolUp,
+            poolDown = poolDown,
+            roundId = roundId,
+            multUp = multUp,
+            multDown = multDown,
+            recentOutcomes = recentOutcomes,
+            targetPrice = targetPrice
+        )
+        return VALCoreService.instance != null
+    }
+
+    @JavascriptInterface
     fun predikSetSettleVenue(venueKey: String): String = VALCoreService.updateFeedVenue(venueKey)
+
+    @JavascriptInterface
+    fun predikSetTapeThresholds(tapeMinUsd: Double, liqMinUsd: Double, bigTradeUsd: Double): String {
+        return VALCoreService.updateFeedTapeThresholds(tapeMinUsd, liqMinUsd, bigTradeUsd)
+    }
+
+    @JavascriptInterface
+    fun predikSetExtraVenuesEnabled(enabled: Boolean): String {
+        return VALCoreService.setExtraVenuesEnabled(enabled)
+    }
+
+    @JavascriptInterface
+    fun predikSetAutoSnapOnLock(enabled: Boolean): String {
+        return VALCoreService.setAutoSnapOnLock(enabled)
+    }
 
     @JavascriptInterface
     fun predikResetSession(): String = VALCoreService.resetPredikSession()
@@ -769,6 +965,12 @@ class VALBridge(
     }
 
     fun shutdown() {
+        if (VALCoreService.screenCaptureProvider === captureProvider) {
+            VALCoreService.screenCaptureProvider = null
+        }
+        if (VALCoreService.onGeminiCommandResult === geminiResultHandler) {
+            VALCoreService.onGeminiCommandResult = null
+        }
         runCatching { asyncPool.shutdownNow() }
         runCatching { tts?.stop(); tts?.shutdown() }
     }
