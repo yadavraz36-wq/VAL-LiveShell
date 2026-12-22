@@ -29,16 +29,19 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.round
 
 /**
- * VAL OS — predik-lab Two-Brain Paper Engine.
- * 1) Offline fast Kotlin evaluator (0-5ms): scores every 20s BID -> 10s LOCK round
- *    against active formula.json + shadow candidate formulas (walk-forward testing).
- * 2) Text-only Gemini researcher: reviews recent resolved rounds + anomalies every
- *    N rounds and queues strictly validated candidate formulas for unseen-round testing.
+ * VAL OS — predik-lab Two-Brain Paper Engine (v3.5).
+ * 1) Fast Kotlin evaluator (0-5ms): real dynamic UP/DOWN Parimutuel EV,
+ *    full per-feature breakdown JSON, 1s/5s candle + wall add/fill/pull features,
+ *    and shadow walk-forward candidate testing.
+ * 2) Gemini cloud brain (Keystore AES-GCM encrypted key): round forensic reviews
+ *    (with optional loss screenshot attachment) + interactive Search/Instruction Bar
+ *    returning strict JSON patches for formula.json, candidates, hot modules, and UI cards.
  *
  * Strict paper-observation mode only (zero live order execution).
  */
@@ -60,10 +63,13 @@ class PaperFormulaLab(
         val wOfiZ: Double = 0.9,
         val wBasis: Double = 0.35,
         val wWallPull: Double = 1.0,
+        val wWallAdd: Double = 0.0,
+        val wWallFill: Double = 0.0,
         val wLiq: Double = 0.65,
         val wAbsorption: Double = 1.35,
         val wFakeout: Double = 1.5,
         val wCandle1s: Double = 0.45,
+        val wCandle5s: Double = 0.0,
         val wPredikGap: Double = 0.9,
         val cvdScaleUsd: Double = 180_000.0,
         val burstScaleUsd: Double = 120_000.0,
@@ -78,6 +84,12 @@ class PaperFormulaLab(
         val minPrintsPerSec: Double = 2.0,
         val maxAllowedLagMs: Long = 450L,
         val payoutMult: Double = 1.85,
+        val poolFeePct: Double = 0.05,
+        val probK: Double = 0.28,
+        val useEvGate: Boolean = true,
+        val minEv: Double = 0.0,
+        val allowAsymmetricEv: Boolean = false,
+        val autoApplyGeminiSafe: Boolean = false,
         val flatEpsilonUsd: Double = 0.01,
         val clockOffsetSec: Int = 0,
         val lockDurationMs: Long = 10_000L,
@@ -100,10 +112,13 @@ class PaperFormulaLab(
             put("wOfiZ", round4(wOfiZ))
             put("wBasis", round4(wBasis))
             put("wWallPull", round4(wWallPull))
+            put("wWallAdd", round4(wWallAdd))
+            put("wWallFill", round4(wWallFill))
             put("wLiq", round4(wLiq))
             put("wAbsorption", round4(wAbsorption))
             put("wFakeout", round4(wFakeout))
             put("wCandle1s", round4(wCandle1s))
+            put("wCandle5s", round4(wCandle5s))
             put("wPredikGap", round4(wPredikGap))
             put("cvdScaleUsd", round2(cvdScaleUsd))
             put("burstScaleUsd", round2(burstScaleUsd))
@@ -118,6 +133,12 @@ class PaperFormulaLab(
             put("minPrintsPerSec", round2(minPrintsPerSec))
             put("maxAllowedLagMs", maxAllowedLagMs)
             put("payoutMult", round4(payoutMult))
+            put("poolFeePct", round4(poolFeePct))
+            put("probK", round4(probK))
+            put("useEvGate", useEvGate)
+            put("minEv", round4(minEv))
+            put("allowAsymmetricEv", allowAsymmetricEv)
+            put("autoApplyGeminiSafe", autoApplyGeminiSafe)
             put("flatEpsilonUsd", round4(flatEpsilonUsd))
             put("clockOffsetSec", clockOffsetSec)
             put("lockDurationMs", lockDurationMs)
@@ -128,30 +149,50 @@ class PaperFormulaLab(
         }
     }
 
+    private data class MultInfo(
+        val multUp: Double,
+        val multDown: Double,
+        val source: String // PREDIK_MULT, PREDIK_POOL, DEFAULT_FIXED
+    )
+
     private data class EvalResult(
         val direction: String, // "UP", "DOWN", "SKIP"
         val score: Double,
         val reason: String,
-        val featuresJson: String
-    )
+        val featuresJson: String,
+        val breakdownObj: JSONObject,
+        val evUp: Double,
+        val evDown: Double,
+        val pUp: Double,
+        val pDown: Double
+    ) {
+        val breakdownJson: String get() = breakdownObj.toString()
+    }
 
     private class BucketStats(
         var wins: Int = 0,
         var losses: Int = 0,
         var skips: Int = 0,
-        var netUnits: Double = 0.0
+        var netUnits: Double = 0.0,
+        var multSum: Double = 0.0
     ) {
         val resolved: Int get() = wins + losses
         val winRate: Double get() = if (resolved > 0) wins.toDouble() / resolved.toDouble() else 0.0
+        fun avgMult(fallback: Double): Double =
+            if (resolved > 0 && multSum > 0.0) multSum / resolved.toDouble() else fallback
 
         fun record(isWin: Int, payoutMult: Double) {
             when (isWin) {
                 1 -> {
                     wins++
-                    netUnits += max(0.01, payoutMult - 1.0)
+                    val eff = max(1.01, payoutMult)
+                    multSum += eff
+                    netUnits += eff - 1.0
                 }
                 0 -> {
                     losses++
+                    val eff = max(1.01, payoutMult)
+                    multSum += eff
                     netUnits -= 1.0
                 }
                 else -> skips++
@@ -163,6 +204,7 @@ class PaperFormulaLab(
             losses = 0
             skips = 0
             netUnits = 0.0
+            multSum = 0.0
         }
 
         fun toJson(): JSONObject = JSONObject().apply {
@@ -172,6 +214,7 @@ class PaperFormulaLab(
             put("resolved", resolved)
             put("wrPct", round2(winRate * 100.0))
             put("netUnits", round2(netUnits))
+            if (resolved > 0 && multSum > 0.0) put("avgMult", round2(multSum / resolved.toDouble()))
         }
     }
 
@@ -186,6 +229,8 @@ class PaperFormulaLab(
         var pendingDir: String = "SKIP",
         var pendingScore: Double = 0.0,
         var pendingReason: String = "",
+        var pendingMultUp: Double = 1.85,
+        var pendingMultDown: Double = 1.85,
         var status: String = "TESTING"
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
@@ -217,7 +262,13 @@ class PaperFormulaLab(
         val poolUp: Double,
         val poolDown: Double,
         val payoutMult: Double,
-        val featuresJson: String
+        val multUp: Double,
+        val multDown: Double,
+        val evUp: Double,
+        val evDown: Double,
+        val featuresJson: String,
+        val breakdownJson: String,
+        val recentOutcomes: String
     )
 
     companion object {
@@ -230,11 +281,15 @@ class PaperFormulaLab(
         private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
         private const val FILE_FORMULA = "formula.json"
+        private const val FILE_FORMULA_BAK = "formula.json.bak"
         private const val FILE_CANDIDATES = "formula_candidates.json"
         private const val FILE_REVIEWS = "gemini_reviews.jsonl"
+        private const val FILE_COMMANDS = "gemini_commands.jsonl"
+        private const val FILE_UI_CARDS = "ui_cards.json"
 
-        private const val MAX_CANDIDATES = 5
+        private const val MAX_CANDIDATES = 6
         private const val MAX_REVIEW_HISTORY = 12
+        private const val MAX_COMMAND_HISTORY = 15
         private const val MIN_LOCK_GAP_MS = 15_000L
         private const val AUTO_REVIEW_COOLDOWN_MS = 5L * 60_000L
         private const val MANUAL_REVIEW_COOLDOWN_MS = 15_000L
@@ -246,6 +301,10 @@ class PaperFormulaLab(
         private fun round4(v: Double): Double = if (v.isFinite()) round(v * 10_000.0) / 10_000.0 else 0.0
         private fun clamp(v: Double, lo: Double, hi: Double): Double =
             if (!v.isFinite()) 0.0 else min(hi, max(lo, v))
+        private fun sigmoid(x: Double): Double = 1.0 / (1.0 + exp(-x.coerceIn(-12.0, 12.0)))
+
+        private fun safeFileName(raw: String): String =
+            raw.trim().replace(Regex("[^a-zA-Z0-9_.-]"), "_").take(64).ifBlank { "custom_edge.js" }
 
         private fun optFiniteDouble(
             obj: JSONObject,
@@ -274,6 +333,7 @@ class PaperFormulaLab(
 
     private val started = AtomicBoolean(false)
     private val reviewInFlight = AtomicBoolean(false)
+    private val commandInFlight = AtomicBoolean(false)
     private val stateLock = Any()
 
     private val prefs: SharedPreferences =
@@ -281,12 +341,13 @@ class PaperFormulaLab(
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
     private var ioExecutor: ScheduledExecutorService? = null
+    private var cmdExecutor: ScheduledExecutorService? = null
 
     @Volatile private var sessionApiKeyFallback: String = ""
     @Volatile private var activeFormula: FormulaSpec = FormulaSpec()
@@ -297,7 +358,11 @@ class PaperFormulaLab(
     @Volatile private var lastReviewStatus: String = "IDLE"
     @Volatile private var lastReviewSummary: String = ""
     @Volatile private var lastReviewError: String = ""
+    @Volatile private var lastCommandStatus: String = "IDLE"
+    @Volatile private var lastCommandError: String = ""
     @Volatile private var lastRoundEventSummary: String = "WAITING"
+    @Volatile private var lastLiveBreakdownJson: String = "{}"
+    @Volatile private var lastLockBreakdownJson: String = "{}"
 
     // Protected by `stateLock`
     private var pendingRound: PendingRound? = null
@@ -306,6 +371,8 @@ class PaperFormulaLab(
     private val activeWeekday = BucketStats()
     private val activeWeekend = BucketStats()
     private val reviewHistory = ArrayDeque<JSONObject>()
+    private val commandHistory = ArrayDeque<JSONObject>()
+    private var lastPendingAction: JSONObject? = null
     private var roundsSinceReview: Int = 0
     private var totalRoundsSettled: Int = 0
     private var candidateSeq: Int = 0
@@ -319,7 +386,11 @@ class PaperFormulaLab(
         val exec = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "VAL-FormulaLab").apply { isDaemon = true }
         }
+        val cExec = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "VAL-GeminiCmd").apply { isDaemon = true }
+        }
         ioExecutor = exec
+        cmdExecutor = cExec
         exec.execute {
             try {
                 ensureModuleFilesAndLoad()
@@ -332,7 +403,9 @@ class PaperFormulaLab(
     fun stop() {
         if (!started.compareAndSet(true, false)) return
         ioExecutor?.shutdownNow()
+        cmdExecutor?.shutdownNow()
         ioExecutor = null
+        cmdExecutor = null
     }
 
     fun setGeminiConfig(apiKey: String, model: String? = null): JSONObject {
@@ -368,6 +441,8 @@ class PaperFormulaLab(
     fun getGeminiModel(): String =
         prefs.getString(PREF_MODEL, DEFAULT_MODEL)?.takeIf { it.isNotBlank() } ?: DEFAULT_MODEL
 
+    fun hasGeminiKey(): Boolean = readGeminiApiKey().isNotEmpty()
+
     fun getActiveFormulaJson(): String = activeFormula.toJson().toString(2)
 
     fun reloadFormulaFromDisk(): JSONObject {
@@ -387,6 +462,7 @@ class PaperFormulaLab(
         return try {
             val obj = JSONObject(rawJson)
             val parsed = parseFormulaJson(obj, activeFormula)
+            saveFormulaBackup()
             synchronized(stateLock) {
                 activeFormula = parsed
                 activeOverall.reset()
@@ -403,12 +479,36 @@ class PaperFormulaLab(
         }
     }
 
+    fun rollbackFormula(): JSONObject {
+        return try {
+            val bak = File(resolveModulesDir(), FILE_FORMULA_BAK)
+            if (!bak.exists()) return JSONObject().put("ok", false).put("error", "NO_BACKUP")
+            val text = bak.readText(Charsets.UTF_8)
+            val parsed = parseFormulaJson(JSONObject(text), activeFormula)
+            synchronized(stateLock) {
+                activeFormula = parsed
+                activeOverall.reset()
+                activeWeekday.reset()
+                activeWeekend.reset()
+                roundsSinceReview = 0
+            }
+            writeTextSafe(File(resolveModulesDir(), FILE_FORMULA), parsed.toJson().toString(2))
+            recorder.setMeta("active_formula_id", parsed.id)
+            JSONObject().put("ok", true).put("rolledBackTo", parsed.id)
+        } catch (t: Throwable) {
+            JSONObject().put("ok", false).put("error", t.message ?: "rollback_failed")
+        }
+    }
+
     fun promoteCandidate(formulaId: String): JSONObject {
         val target: FormulaSpec
         synchronized(stateLock) {
             val idx = candidates.indexOfFirst { it.spec.id == formulaId }
             if (idx < 0) return JSONObject().put("ok", false).put("error", "candidate_not_found")
             target = candidates.removeAt(idx).spec
+        }
+        saveFormulaBackup()
+        synchronized(stateLock) {
             activeFormula = target
             activeOverall.reset()
             activeWeekday.reset()
@@ -420,6 +520,68 @@ class PaperFormulaLab(
         return JSONObject().put("ok", true).put("promotedId", target.id)
     }
 
+    // ==================== TERMUX-STYLE HOT MODULES ====================
+    fun listHotModules(): JSONArray {
+        val arr = JSONArray()
+        val dir = resolveHotModulesDir()
+        dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".bak") && !it.name.endsWith(".tmp") }
+            ?.sortedBy { it.name.lowercase() }
+            ?.forEach { f ->
+                val hasBak = File(dir, "${f.name}.bak").exists()
+                arr.put(JSONObject().apply {
+                    put("name", f.name)
+                    put("size", f.length())
+                    put("modified", f.lastModified())
+                    put("hasBackup", hasBak)
+                    put("path", f.absolutePath)
+                })
+            }
+        return arr
+    }
+
+    fun readHotModule(name: String): String {
+        val f = File(resolveHotModulesDir(), safeFileName(name))
+        return if (f.exists() && f.isFile) runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("") else ""
+    }
+
+    fun saveHotModule(name: String, content: String): JSONObject {
+        return try {
+            val safe = safeFileName(name)
+            val dir = resolveHotModulesDir()
+            val target = File(dir, safe)
+            if (target.exists() && target.isFile) {
+                writeTextSafe(File(dir, "$safe.bak"), target.readText(Charsets.UTF_8))
+            }
+            writeTextSafe(target, content)
+            JSONObject().put("ok", true).put("name", safe).put("path", target.absolutePath).put("size", target.length())
+        } catch (t: Throwable) {
+            JSONObject().put("ok", false).put("error", t.message ?: "save_failed")
+        }
+    }
+
+    fun rollbackHotModule(name: String): JSONObject {
+        return try {
+            val safe = safeFileName(name)
+            val dir = resolveHotModulesDir()
+            val bak = File(dir, "$safe.bak")
+            if (!bak.exists()) return JSONObject().put("ok", false).put("error", "NO_BACKUP")
+            val content = bak.readText(Charsets.UTF_8)
+            writeTextSafe(File(dir, safe), content)
+            JSONObject().put("ok", true).put("name", safe).put("size", content.length)
+        } catch (t: Throwable) {
+            JSONObject().put("ok", false).put("error", t.message ?: "rollback_failed")
+        }
+    }
+
+    fun getUiCardsJson(): JSONArray {
+        return try {
+            val f = File(resolveModulesDir(), FILE_UI_CARDS)
+            if (f.exists()) JSONArray(f.readText(Charsets.UTF_8)) else JSONArray()
+        } catch (_: Throwable) {
+            JSONArray()
+        }
+    }
+
     fun onSnapshot(
         snap: MultiExchangeFeed.MarketSnapshot,
         ev: FeatureRecorder.RecorderEvent
@@ -429,6 +591,11 @@ class PaperFormulaLab(
         val obs = recorder.getPredikObservation()
         val obsFresh = obs.isFresh(nowElapsed)
         val formula = activeFormula
+        val mult = computeEffectiveMultipliers(obs, obsFresh, formula)
+
+        // Continuously refresh transparent live breakdown for HUD/LocalBrain/Gemini
+        val liveEval = evaluateFormula(snap, ev, formula, mult)
+        lastLiveBreakdownJson = liveEval.breakdownJson
 
         var roundEvent: JSONObject? = null
         var shouldTriggerReview = false
@@ -483,11 +650,11 @@ class PaperFormulaLab(
                 }
                 if (synTriggered) lastSyntheticCycleLocked = cycleIdx
                 lastLockWallMs = nowWall
-                roundEvent = lockNewRound(roundId, source, snap, ev, obs, obsFresh, formula, nowWall)
+                roundEvent = lockNewRound(roundId, source, snap, ev, obs, obsFresh, formula, mult, liveEval, nowWall)
             }
         }
 
-        // 3) Auto-trigger text-only Gemini researcher in background
+        // 3) Auto-trigger Gemini researcher in background
         if (shouldTriggerReview) {
             triggerGeminiReviewAsync(manual = false)
         }
@@ -503,10 +670,15 @@ class PaperFormulaLab(
         obs: FeatureRecorder.PredikObs,
         obsFresh: Boolean,
         formula: FormulaSpec,
+        mult: MultInfo,
+        activeEval: EvalResult,
         nowWall: Long
     ): JSONObject {
-        val activeEval = evaluateFormula(snap, ev, formula)
-        val payout = computeEffectivePayout(obs, obsFresh, formula)
+        val dirMult = when (activeEval.direction) {
+            "UP" -> mult.multUp
+            "DOWN" -> mult.multDown
+            else -> (mult.multUp + mult.multDown) * 0.5
+        }
         val p = PendingRound(
             roundId = roundId,
             startTs = nowWall - 20_000L,
@@ -523,10 +695,17 @@ class PaperFormulaLab(
             formulaId = formula.id,
             poolUp = if (obsFresh) obs.poolUp else 0.0,
             poolDown = if (obsFresh) obs.poolDown else 0.0,
-            payoutMult = payout,
-            featuresJson = activeEval.featuresJson
+            payoutMult = dirMult,
+            multUp = mult.multUp,
+            multDown = mult.multDown,
+            evUp = activeEval.evUp,
+            evDown = activeEval.evDown,
+            featuresJson = activeEval.featuresJson,
+            breakdownJson = activeEval.breakdownJson,
+            recentOutcomes = if (obsFresh) obs.recentOutcomes else ""
         )
 
+        lastLockBreakdownJson = activeEval.breakdownJson
         synchronized(stateLock) {
             pendingRound = p
             lastSignalDir = activeEval.direction
@@ -534,11 +713,13 @@ class PaperFormulaLab(
             lastSignalReason = activeEval.reason
             lastRoundEventSummary = "LOCK $source ${activeEval.direction} (${round2(activeEval.score)})"
             for (c in candidates) {
-                val ce = evaluateFormula(snap, ev, c.spec)
+                val ce = evaluateFormula(snap, ev, c.spec, mult)
                 c.pendingRoundId = roundId
                 c.pendingDir = ce.direction
                 c.pendingScore = ce.score
                 c.pendingReason = ce.reason
+                c.pendingMultUp = mult.multUp
+                c.pendingMultDown = mult.multDown
             }
         }
 
@@ -551,8 +732,14 @@ class PaperFormulaLab(
             put("reason", activeEval.reason)
             put("lockPx", round2(snap.settlePrice))
             put("predikLockPx", round2(p.predikLockPx))
-            put("payout", round2(payout))
+            put("payout", round2(dirMult))
+            put("multUp", round2(mult.multUp))
+            put("multDown", round2(mult.multDown))
+            put("evUp", round4(activeEval.evUp))
+            put("evDown", round4(activeEval.evDown))
+            put("multSrc", mult.source)
             put("formulaId", formula.id)
+            put("breakdown", activeEval.breakdownObj)
         }
     }
 
@@ -589,6 +776,12 @@ class PaperFormulaLab(
         }
 
         val activeWin = scoreDirection(p.signalDir, actualDir)
+        val settledMult = when (p.signalDir) {
+            "UP" -> max(1.05, p.multUp)
+            "DOWN" -> max(1.05, p.multDown)
+            else -> max(1.05, p.payoutMult)
+        }
+
         val record = FeatureRecorder.RoundRecord(
             roundId = p.roundId,
             startTs = p.startTs,
@@ -610,8 +803,15 @@ class PaperFormulaLab(
             isWin = activeWin,
             poolUp = p.poolUp,
             poolDown = p.poolDown,
-            payoutMult = p.payoutMult,
-            featuresJson = p.featuresJson
+            payoutMult = settledMult,
+            featuresJson = p.featuresJson,
+            multUp = p.multUp,
+            multDown = p.multDown,
+            evUp = p.evUp,
+            evDown = p.evDown,
+            breakdownJson = p.breakdownJson,
+            snapshotPath = "",
+            recentOutcomes = p.recentOutcomes
         )
         recorder.enqueueRound(record)
 
@@ -624,36 +824,42 @@ class PaperFormulaLab(
             totalRoundsSettled++
 
             if (actualDir != "VOID") {
-                activeOverall.record(activeWin, p.payoutMult)
-                if (p.isWeekend) activeWeekend.record(activeWin, p.payoutMult)
-                else activeWeekday.record(activeWin, p.payoutMult)
+                activeOverall.record(activeWin, settledMult)
+                if (p.isWeekend) activeWeekend.record(activeWin, settledMult)
+                else activeWeekday.record(activeWin, settledMult)
                 roundsSinceReview++
             }
 
-            val breakEven = if (p.payoutMult > 1.0) 1.0 / p.payoutMult else 0.55
             var bestPromoteIdx = -1
-            var bestPromoteWr = breakEven + formula.minEdgeMargin
+            var bestPromoteScore = -999.0
 
             for (i in candidates.indices) {
                 val c = candidates[i]
                 if (c.pendingRoundId != p.roundId) continue
                 val cWin = scoreDirection(c.pendingDir, actualDir)
+                val cMult = when (c.pendingDir) {
+                    "UP" -> max(1.05, c.pendingMultUp)
+                    "DOWN" -> max(1.05, c.pendingMultDown)
+                    else -> settledMult
+                }
                 if (actualDir != "VOID") {
-                    c.overall.record(cWin, p.payoutMult)
-                    if (p.isWeekend) c.weekend.record(cWin, p.payoutMult)
-                    else c.weekday.record(cWin, p.payoutMult)
+                    c.overall.record(cWin, cMult)
+                    if (p.isWeekend) c.weekend.record(cWin, cMult)
+                    else c.weekday.record(cWin, cMult)
                     dirtyCandidates = true
 
                     if (c.overall.resolved >= formula.minEvalRounds) {
                         val wr = c.overall.winRate
+                        val cAvgMult = c.overall.avgMult(formula.payoutMult)
+                        val cBreakEven = if (cAvgMult > 1.0) 1.0 / cAvgMult else 0.55
                         val beatsActive = activeOverall.resolved < 10 || wr > activeOverall.winRate + 0.01
-                        if (wr >= breakEven + formula.minEdgeMargin && beatsActive) {
+                        if (wr >= cBreakEven + formula.minEdgeMargin && c.overall.netUnits > 0.0 && beatsActive) {
                             c.status = "READY_TO_PROMOTE"
-                            if (wr > bestPromoteWr) {
-                                bestPromoteWr = wr
+                            if (c.overall.netUnits > bestPromoteScore) {
+                                bestPromoteScore = c.overall.netUnits
                                 bestPromoteIdx = i
                             }
-                        } else if (wr < breakEven - 0.04) {
+                        } else if (wr < cBreakEven - 0.04) {
                             c.status = "UNDERPERFORMING"
                         } else {
                             c.status = "TESTING"
@@ -692,22 +898,34 @@ class PaperFormulaLab(
         }
 
         if (promotedId != null) {
+            saveFormulaBackup()
             recorder.setMeta("active_formula_id", promotedId!!)
         }
         if (dirtyCandidates || promotedId != null) {
             persistFormulaAndCandidatesAsync()
         }
 
+        val bdObj = runCatching { JSONObject(p.breakdownJson) }.getOrDefault(JSONObject())
         val evt = JSONObject().apply {
             put("type", "SETTLE")
             put("roundId", p.roundId)
+            put("source", p.source)
             put("actualDir", actualDir)
             put("signalDir", p.signalDir)
+            put("signalScore", round2(p.signalScore))
+            put("signalReason", p.signalReason)
             put("isWin", activeWin)
             put("lockPx", round2(p.lockPx))
             put("settlePx", round2(snap.settlePrice))
             put("predikLockPx", round2(p.predikLockPx))
             put("predikSettlePx", round2(predikSettlePx))
+            put("multUp", round2(p.multUp))
+            put("multDown", round2(p.multDown))
+            put("evUp", round4(p.evUp))
+            put("evDown", round4(p.evDown))
+            put("payoutMult", round2(settledMult))
+            put("breakdown", bdObj)
+            put("needLossSnapshot", activeWin == 0)
             if (promotedId != null) put("promotedId", promotedId)
         }
         return Pair(evt, shouldReview)
@@ -719,22 +937,39 @@ class PaperFormulaLab(
         return if (signalDir == actualDir) 1 else 0
     }
 
-    private fun computeEffectivePayout(
+    private fun computeEffectiveMultipliers(
         obs: FeatureRecorder.PredikObs,
         obsFresh: Boolean,
         formula: FormulaSpec
-    ): Double {
-        if (obsFresh && obs.poolUp > 0.0 && obs.poolDown > 0.0) {
-            return formula.payoutMult.coerceIn(1.1, 3.0)
+    ): MultInfo {
+        if (obsFresh && obs.multUp > 1.01 && obs.multDown > 1.01) {
+            return MultInfo(
+                multUp = obs.multUp.coerceIn(1.05, 10.0),
+                multDown = obs.multDown.coerceIn(1.05, 10.0),
+                source = "PREDIK_MULT"
+            )
         }
-        return formula.payoutMult.coerceIn(1.1, 3.0)
+        if (obsFresh && obs.poolUp > 0.0 && obs.poolDown > 0.0) {
+            val total = obs.poolUp + obs.poolDown
+            val fee = formula.poolFeePct.coerceIn(0.0, 0.25)
+            val net = total * (1.0 - fee)
+            return MultInfo(
+                multUp = (net / obs.poolUp).coerceIn(1.05, 10.0),
+                multDown = (net / obs.poolDown).coerceIn(1.05, 10.0),
+                source = "PREDIK_POOL"
+            )
+        }
+        val fb = formula.payoutMult.coerceIn(1.1, 3.0)
+        return MultInfo(multUp = fb, multDown = fb, source = "DEFAULT_FIXED")
     }
 
     private fun evaluateFormula(
         snap: MultiExchangeFeed.MarketSnapshot,
         ev: FeatureRecorder.RecorderEvent,
-        f: FormulaSpec
+        f: FormulaSpec,
+        mult: MultInfo
     ): EvalResult {
+        val c5Ref = snap.prevCandle5s ?: snap.activeCandle5s
         val compactFeatures = JSONObject().apply {
             put("dCvd3", snap.cvdDelta3s.toLong())
             put("dCvd5", snap.cvdDelta5s.toLong())
@@ -749,6 +984,10 @@ class PaperFormulaLab(
             put("ofiZ", round4(snap.ofiZScore))
             put("pullB", snap.wallPulledBidUsd2s.toLong())
             put("pullA", snap.wallPulledAskUsd2s.toLong())
+            put("addB", snap.wallAddedBidUsd2s.toLong())
+            put("addA", snap.wallAddedAskUsd2s.toLong())
+            put("fillB", snap.wallFilledBidUsd2s.toLong())
+            put("fillA", snap.wallFilledAskUsd2s.toLong())
             put("liqL", snap.liqLongUsd5s.toLong())
             put("liqS", snap.liqShortUsd5s.toLong())
             put("abs", snap.absorptionFlag)
@@ -757,21 +996,45 @@ class PaperFormulaLab(
             put("pGap", round2(ev.predikGap))
             put("pps", round2(snap.printsPerSec))
             put("sprd", round2(snap.primaryBook.spread))
+            put("mUp", round2(mult.multUp))
+            put("mDn", round2(mult.multDown))
+            put("mSrc", mult.source)
+            if (c5Ref != null) {
+                put("c5BodyR", round4(c5Ref.bodyRatio))
+                put("c5UW", round2(c5Ref.upperWick))
+                put("c5LW", round2(c5Ref.lowerWick))
+            }
             put("anom", ev.anomalyTag)
         }.toString()
 
-        if (!snap.feedValid || snap.settlePrice <= 0.0) {
-            return EvalResult("SKIP", 0.0, "INVALID_FEED:${snap.invalidReason}", compactFeatures)
+        val beUp = 1.0 / max(1.01, mult.multUp)
+        val beDown = 1.0 / max(1.01, mult.multDown)
+
+        fun hardSkip(reason: String): EvalResult {
+            val bd = JSONObject().apply {
+                put("gate", reason)
+                put("total", 0.0)
+                put("minReq", round4(f.minScore + if (ev.isWeekend) f.weekendMinScoreBoost else 0.0))
+                put("multUp", round2(mult.multUp))
+                put("multDown", round2(mult.multDown))
+                put("beUp", round2(beUp * 100.0))
+                put("beDown", round2(beDown * 100.0))
+                put("multSrc", mult.source)
+                put("pUp", 0.5)
+                put("pDown", 0.5)
+                put("evUp", round4(0.5 * mult.multUp - 1.0))
+                put("evDown", round4(0.5 * mult.multDown - 1.0))
+                put("dir", "SKIP")
+            }
+            return EvalResult("SKIP", 0.0, reason, compactFeatures, bd, 0.5 * mult.multUp - 1.0, 0.5 * mult.multDown - 1.0, 0.5, 0.5)
         }
-        if (snap.maxLagMs > f.maxAllowedLagMs) {
-            return EvalResult("SKIP", 0.0, "LAG_${snap.maxLagMs}ms", compactFeatures)
-        }
+
+        if (!snap.feedValid || snap.settlePrice <= 0.0) return hardSkip("INVALID_FEED:${snap.invalidReason}")
+        if (snap.maxLagMs > f.maxAllowedLagMs) return hardSkip("LAG_${snap.maxLagMs}ms")
         if (f.maxSpreadUsd > 0.0 && snap.primaryBook.spread > f.maxSpreadUsd) {
-            return EvalResult("SKIP", 0.0, "WIDE_SPREAD_${round2(snap.primaryBook.spread)}", compactFeatures)
+            return hardSkip("WIDE_SPREAD_${round2(snap.primaryBook.spread)}")
         }
-        if (snap.printsPerSec < f.minPrintsPerSec) {
-            return EvalResult("SKIP", 0.0, "LOW_TAPE_${round2(snap.printsPerSec)}", compactFeatures)
-        }
+        if (snap.printsPerSec < f.minPrintsPerSec) return hardSkip("LOW_TAPE_${round2(snap.printsPerSec)}")
 
         val cvdScale = max(10_000.0, f.cvdScaleUsd)
         val burstScale = max(10_000.0, f.burstScaleUsd)
@@ -803,6 +1066,8 @@ class PaperFormulaLab(
         val sBasis = clamp(snap.spotPerpBasis / basisScale, -2.0, 2.0) * f.wBasis
 
         val sPull = clamp((snap.wallPulledAskUsd2s - snap.wallPulledBidUsd2s) / pullScale, -2.5, 2.5) * f.wWallPull
+        val sAdd = clamp((snap.wallAddedBidUsd2s - snap.wallAddedAskUsd2s) / pullScale, -2.5, 2.5) * f.wWallAdd
+        val sFill = clamp((snap.wallFilledAskUsd2s - snap.wallFilledBidUsd2s) / pullScale, -2.5, 2.5) * f.wWallFill
         val sLiq = clamp((snap.liqShortUsd5s - snap.liqLongUsd5s) / liqScale, -2.5, 2.5) * f.wLiq
 
         val sAbs = when (snap.absorptionFlag) {
@@ -810,7 +1075,6 @@ class PaperFormulaLab(
             "BEAR_ABSORB" -> 1.0 * f.wAbsorption
             else -> 0.0
         }
-
         val sFake = when (snap.fakeoutFlag) {
             "FAKE_UP_INTO_SELL" -> -1.0 * f.wFakeout
             "FAKE_DOWN_INTO_BUY" -> 1.0 * f.wFakeout
@@ -824,33 +1088,362 @@ class PaperFormulaLab(
             clamp(dir * c.bodyRatio * 0.7 + wickBias * 0.6, -1.5, 1.5) * f.wCandle1s
         } else 0.0
 
+        val sCandle5 = if (c5Ref != null) {
+            val dir = if (c5Ref.close >= c5Ref.open) 1.0 else -1.0
+            val wickBias = (c5Ref.lowerWick - c5Ref.upperWick) / max(0.5, c5Ref.range)
+            clamp(dir * c5Ref.bodyRatio * 0.7 + wickBias * 0.6, -1.5, 1.5) * f.wCandle5s
+        } else 0.0
+
         val sGap = if (ev.predikPrice > 0.0) {
             clamp(-ev.predikGap / gapScale, -2.0, 2.0) * f.wPredikGap
         } else 0.0
 
         val total = sCvd3 + sCvd5 + sCvd10 + sBurst500 + sBurst1500 + sBig +
-            sObi + sVenueObi + sOfiZ + sBasis + sPull + sLiq + sAbs + sFake + sCandle + sGap
+            sObi + sVenueObi + sOfiZ + sBasis + sPull + sAdd + sFill + sLiq +
+            sAbs + sFake + sCandle + sCandle5 + sGap
 
         val minReq = f.minScore + if (ev.isWeekend) f.weekendMinScoreBoost else 0.0
+        val pUp = clamp(sigmoid(total * f.probK), 0.05, 0.95)
+        val pDown = 1.0 - pUp
+        val evUp = pUp * mult.multUp - 1.0
+        val evDown = pDown * mult.multDown - 1.0
+
         val direction = when {
-            total >= minReq -> "UP"
-            total <= -minReq -> "DOWN"
+            total >= minReq && (!f.useEvGate || evUp >= f.minEv) -> "UP"
+            total <= -minReq && (!f.useEvGate || evDown >= f.minEv) -> "DOWN"
+            f.allowAsymmetricEv && evUp >= f.minEv && evUp >= evDown && total >= f.minScore * 0.5 -> "UP"
+            f.allowAsymmetricEv && evDown >= f.minEv && evDown > evUp && total <= -f.minScore * 0.5 -> "DOWN"
             else -> "SKIP"
         }
 
-        val reasons = ArrayList<String>(4)
+        val reasons = ArrayList<String>(5)
         if (snap.fakeoutFlag != "NONE") reasons.add(snap.fakeoutFlag)
         if (snap.absorptionFlag != "NONE") reasons.add(snap.absorptionFlag)
         if (abs(sBurst1500) >= 0.4) reasons.add(if (sBurst1500 > 0) "BURST_B" else "BURST_S")
         if (abs(sCvd3) >= 0.4) reasons.add(if (sCvd3 > 0) "CVD3+" else "CVD3-")
         if (abs(sPull) >= 0.4) reasons.add(if (sPull > 0) "PULL_A" else "PULL_B")
+        if (abs(sAdd) >= 0.35) reasons.add(if (sAdd > 0) "ADD_B" else "ADD_A")
+        if (abs(sFill) >= 0.35) reasons.add(if (sFill > 0) "EAT_A" else "EAT_B")
         if (abs(sGap) >= 0.35) reasons.add(if (sGap > 0) "LAG_UP" else "LAG_DN")
+        if (direction == "SKIP" && f.useEvGate && abs(total) >= minReq) reasons.add("NEG_EV")
         val reasonStr = if (reasons.isEmpty()) "WEAK_EDGE" else reasons.joinToString("+")
 
-        return EvalResult(direction, round4(total), reasonStr, compactFeatures)
+        val breakdownObj = JSONObject().apply {
+            put("gate", "OK")
+            put("dir", direction)
+            put("total", round4(total))
+            put("minReq", round4(minReq))
+            put("pUp", round4(pUp))
+            put("pDown", round4(pDown))
+            put("multUp", round2(mult.multUp))
+            put("multDown", round2(mult.multDown))
+            put("beUp", round2(beUp * 100.0))
+            put("beDown", round2(beDown * 100.0))
+            put("evUp", round4(evUp))
+            put("evDown", round4(evDown))
+            put("multSrc", mult.source)
+            put("sCvd3", round4(sCvd3))
+            put("sCvd5", round4(sCvd5))
+            put("sCvd10", round4(sCvd10))
+            put("sBurst500", round4(sBurst500))
+            put("sBurst1500", round4(sBurst1500))
+            put("sBig", round4(sBig))
+            put("sObi", round4(sObi))
+            put("sVenueObi", round4(sVenueObi))
+            put("sOfiZ", round4(sOfiZ))
+            put("sBasis", round4(sBasis))
+            put("sPull", round4(sPull))
+            put("sAdd", round4(sAdd))
+            put("sFill", round4(sFill))
+            put("sLiq", round4(sLiq))
+            put("sAbs", round4(sAbs))
+            put("sFake", round4(sFake))
+            put("sCandle", round4(sCandle))
+            put("sCandle5", round4(sCandle5))
+            put("sGap", round4(sGap))
+        }
+
+        return EvalResult(direction, round4(total), reasonStr, compactFeatures, breakdownObj, evUp, evDown, pUp, pDown)
     }
 
-    fun triggerGeminiReviewAsync(manual: Boolean): JSONObject {
+    // ==================== GEMINI INTERACTIVE SEARCH / INSTRUCTION BAR ====================
+    fun askGeminiCommandAsync(
+        userPrompt: String,
+        imageBase64: String = "",
+        attachLatestLossSnap: Boolean = false,
+        onComplete: ((JSONObject) -> Unit)? = null
+    ): JSONObject {
+        val cleanPrompt = userPrompt.trim()
+        if (cleanPrompt.isEmpty()) {
+            return JSONObject().put("ok", false).put("error", "EMPTY_PROMPT")
+        }
+        val apiKey = readGeminiApiKey()
+        if (apiKey.isEmpty()) {
+            return JSONObject().put("ok", false).put("error", "GEMINI_KEY_MISSING")
+        }
+        if (!commandInFlight.compareAndSet(false, true)) {
+            return JSONObject().put("ok", false).put("error", "COMMAND_ALREADY_RUNNING")
+        }
+        lastCommandStatus = "RUNNING"
+        lastCommandError = ""
+
+        val exec = cmdExecutor
+        if (exec == null) {
+            commandInFlight.set(false)
+            lastCommandStatus = "STOPPED"
+            return JSONObject().put("ok", false).put("error", "LAB_STOPPED")
+        }
+
+        exec.execute {
+            val out = try {
+                runGeminiCommandBlocking(apiKey, cleanPrompt, imageBase64, attachLatestLossSnap)
+            } catch (t: Throwable) {
+                lastCommandStatus = "ERROR"
+                lastCommandError = t.message?.take(160) ?: "command_failed"
+                Log.e(TAG, "Gemini command error", t)
+                JSONObject().put("ok", false).put("error", lastCommandError)
+            } finally {
+                commandInFlight.set(false)
+            }
+            onComplete?.invoke(out)
+        }
+        return JSONObject().put("ok", true).put("status", "RUNNING")
+    }
+
+    private fun runGeminiCommandBlocking(
+        apiKey: String,
+        userPrompt: String,
+        manualImageBase64: String,
+        attachLatestLossSnap: Boolean
+    ): JSONObject {
+        val model = getGeminiModel()
+        val status = getStatusJson()
+        val rounds = recorder.getRecentRoundsJson(25)
+        val anomalies = recorder.getRecentAnomaliesJson(10)
+        val lossSnap = if (attachLatestLossSnap || manualImageBase64.isBlank()) {
+            recorder.getLatestLossSnapshot(includeImageBase64 = attachLatestLossSnap && manualImageBase64.isBlank())
+        } else null
+
+        val effImgB64 = when {
+            manualImageBase64.isNotBlank() -> manualImageBase64
+            attachLatestLossSnap && lossSnap != null -> lossSnap.optString("imageBase64", "")
+            else -> ""
+        }
+        val modulesList = listHotModules()
+
+        val sysContext = """
+You are VAL's Cloud Gemini Brain inside an Android BTC microstructure & Predik paper-observation lab (v3.5, no real-money order execution).
+Respond in clear Hinglish or English matching the user's style.
+
+Current Status:
+- Active Formula: ${activeFormula.toJson()}
+- Active Stats: ${status.optJSONObject("activeStats")}
+- Live Breakdown: $lastLiveBreakdownJson
+- Candidates: ${status.optJSONArray("candidates")}
+- Hot Modules in Documents/VAL_OS/modules/: $modulesList
+- Latest Loss Forensic Sidecar: ${lossSnap?.optString("sidecarText", "")?.take(1800) ?: "none"}
+- Recent Rounds (up to 25): $rounds
+- Recent Anomalies (up to 10): $anomalies
+
+Feature polarity rules:
+- BULL_ABSORB = aggressive buyers absorbed -> negative weight pushes DOWN.
+- BEAR_ABSORB = aggressive sellers absorbed -> positive weight pushes UP.
+- FAKE_UP_INTO_SELL -> bearish; FAKE_DOWN_INTO_BUY -> bullish.
+- pGap = predikPx - settlePx (negative -> exchange moved UP ahead of Predik).
+- Dynamic multipliers: evUp = pUp * multUp - 1, evDown = pDown * multDown - 1.
+
+User instruction / question:
+"$userPrompt"
+
+Return ONLY valid JSON with this schema (omit unused fields):
+{
+  "action": "REPLY" | "UPDATE_FORMULA" | "QUEUE_CANDIDATE" | "PATCH_HOT_MODULE" | "PATCH_UI_CARD" | "FORENSIC_REVIEW" | "CODE_DIFF",
+  "reply": "direct concise answer under 700 chars",
+  "rootCause": "optional forensic loss root cause",
+  "formulaPatch": { "any partial FormulaSpec keys to update" },
+  "candidateFormula": { "id": "gem_...", "notes": "...", "partial or full FormulaSpec keys" },
+  "moduleName": "optional_edge.js or .json",
+  "moduleCode": "optional full content for hot module",
+  "uiCard": { "id": "custom_id", "title": "CARD TITLE", "expr": "snapshot field e.g. liqL5 or addB", "unit": "USD" },
+  "codeDiff": "optional Kotlin file path + patch snippet if APK-level change is needed"
+}
+        """.trimIndent()
+
+        val partsArr = JSONArray().apply {
+            put(JSONObject().put("text", sysContext))
+            if (effImgB64.isNotBlank()) {
+                val (cleanB64, mime) = FeatureRecorder.stripImageDataUrl(effImgB64)
+                put(JSONObject().put("inlineData", JSONObject().put("mimeType", mime).put("data", cleanB64)))
+            }
+        }
+
+        val reqBodyObj = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().put("parts", partsArr)))
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.25)
+                put("maxOutputTokens", 1400)
+                put("responseMimeType", "application/json")
+            })
+        }
+
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey)
+            .addHeader("Content-Type", "application/json")
+            .post(reqBodyObj.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            val bodyText = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                lastCommandStatus = "HTTP_${resp.code}"
+                lastCommandError = bodyText.take(200)
+                return JSONObject().put("ok", false).put("status", lastCommandStatus).put("error", lastCommandError)
+            }
+
+            val root = JSONObject(bodyText)
+            val respParts = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+            val sb = StringBuilder()
+            if (respParts != null) {
+                for (i in 0 until respParts.length()) {
+                    sb.append(respParts.optJSONObject(i)?.optString("text").orEmpty())
+                }
+            }
+            val cleaned = stripCodeFences(sb.toString()).trim()
+            val actionObj = try {
+                JSONObject(cleaned)
+            } catch (_: Throwable) {
+                JSONObject().put("action", "REPLY").put("reply", cleaned.take(900))
+            }
+
+            actionObj.put("ts", System.currentTimeMillis())
+            actionObj.put("model", model)
+            actionObj.put("prompt", userPrompt.take(300))
+            actionObj.put("attachedImage", effImgB64.isNotBlank())
+
+            val actType = actionObj.optString("action", "REPLY").uppercase()
+            val isMutating = actType in setOf("UPDATE_FORMULA", "QUEUE_CANDIDATE", "PATCH_HOT_MODULE", "PATCH_UI_CARD")
+
+            var autoApplied: JSONObject? = null
+            if (isMutating && activeFormula.autoApplyGeminiSafe) {
+                autoApplied = executeGeminiActionObj(actionObj)
+                actionObj.put("applied", true)
+                actionObj.put("applyResult", autoApplied)
+            } else if (isMutating) {
+                synchronized(stateLock) { lastPendingAction = actionObj }
+            }
+
+            synchronized(stateLock) {
+                commandHistory.addFirst(actionObj)
+                while (commandHistory.size > MAX_COMMAND_HISTORY) commandHistory.removeLast()
+            }
+            appendJsonl(FILE_COMMANDS, actionObj.toString())
+
+            lastCommandStatus = "OK"
+            lastCommandError = ""
+            return JSONObject().apply {
+                put("ok", true)
+                put("action", actionObj)
+                if (autoApplied != null) put("applyResult", autoApplied)
+            }
+        }
+    }
+
+    fun applyLastGeminiAction(): JSONObject {
+        val pending = synchronized(stateLock) { lastPendingAction }
+            ?: return JSONObject().put("ok", false).put("error", "NO_PENDING_ACTION")
+        val res = executeGeminiActionObj(pending)
+        if (res.optBoolean("ok", false)) {
+            synchronized(stateLock) {
+                pending.put("applied", true)
+                lastPendingAction = null
+            }
+        }
+        return res
+    }
+
+    fun dismissLastGeminiAction(): JSONObject {
+        synchronized(stateLock) { lastPendingAction = null }
+        return JSONObject().put("ok", true)
+    }
+
+    private fun executeGeminiActionObj(obj: JSONObject): JSONObject {
+        return when (obj.optString("action", "REPLY").uppercase()) {
+            "UPDATE_FORMULA" -> {
+                val patch = obj.optJSONObject("formulaPatch") ?: obj.optJSONObject("candidateFormula")
+                    ?: return JSONObject().put("ok", false).put("error", "MISSING_FORMULA_PATCH")
+                applyFormulaJson(patch.toString())
+            }
+            "QUEUE_CANDIDATE" -> {
+                val candObj = obj.optJSONObject("candidateFormula") ?: obj.optJSONObject("formulaPatch")
+                    ?: return JSONObject().put("ok", false).put("error", "MISSING_CANDIDATE")
+                val id = addCandidateFromJson(candObj, "GEMINI_CMD")
+                JSONObject().put("ok", id.isNotEmpty()).put("addedCandidate", id)
+            }
+            "PATCH_HOT_MODULE" -> {
+                val name = obj.optString("moduleName", "").ifBlank { "edge_custom.js" }
+                val code = obj.optString("moduleCode", "")
+                if (code.isBlank()) return JSONObject().put("ok", false).put("error", "EMPTY_MODULE_CODE")
+                saveHotModule(name, code)
+            }
+            "PATCH_UI_CARD" -> {
+                val card = obj.optJSONObject("uiCard")
+                    ?: return JSONObject().put("ok", false).put("error", "MISSING_UI_CARD")
+                val id = card.optString("id", "card_${System.currentTimeMillis()}").take(32)
+                card.put("id", id)
+                val existing = getUiCardsJson()
+                val updated = JSONArray()
+                for (i in 0 until existing.length()) {
+                    val item = existing.optJSONObject(i) ?: continue
+                    if (item.optString("id") != id) updated.put(item)
+                }
+                updated.put(card)
+                val file = File(resolveModulesDir(), FILE_UI_CARDS)
+                writeTextSafe(file, updated.toString(2))
+                JSONObject().put("ok", true).put("uiCardId", id).put("count", updated.length())
+            }
+            else -> JSONObject().put("ok", true).put("note", "NO_MUTATION")
+        }
+    }
+
+    private fun addCandidateFromJson(candObj: JSONObject, source: String): String {
+        val seq: Int
+        synchronized(stateLock) {
+            candidateSeq++
+            seq = candidateSeq
+        }
+        val baseSpec = activeFormula
+        val parsedCand = parseFormulaJson(candObj, baseSpec).let { spec ->
+            val safeId = spec.id.replace(Regex("[^a-zA-Z0-9_-]"), "").take(24)
+            val finalId = if (safeId.isNotBlank() && safeId != baseSpec.id) safeId else "gem_r$seq"
+            spec.copy(id = finalId)
+        }
+        var addedId = ""
+        synchronized(stateLock) {
+            val existingIdx = candidates.indexOfFirst { it.spec.id == parsedCand.id }
+            if (existingIdx >= 0) {
+                candidates[existingIdx] = CandidateState(parsedCand, source, System.currentTimeMillis())
+                addedId = parsedCand.id
+            } else {
+                if (candidates.size >= MAX_CANDIDATES) {
+                    val dropIdx = candidates.indexOfFirst { it.status == "UNDERPERFORMING" }
+                        .takeIf { it >= 0 } ?: 0
+                    candidates.removeAt(dropIdx)
+                }
+                candidates.add(CandidateState(parsedCand, source, System.currentTimeMillis()))
+                addedId = parsedCand.id
+            }
+        }
+        if (addedId.isNotEmpty()) persistFormulaAndCandidatesSync()
+        return addedId
+    }
+
+    // ==================== PERIODIC GEMINI RESEARCHER ====================
+    fun triggerGeminiReviewAsync(manual: Boolean, attachLossSnapBase64: String = ""): JSONObject {
         val apiKey = readGeminiApiKey()
         if (apiKey.isEmpty()) {
             return JSONObject().put("ok", false).put("error", "GEMINI_KEY_MISSING")
@@ -876,7 +1469,7 @@ class PaperFormulaLab(
 
         exec.execute {
             try {
-                runGeminiReviewBlocking(apiKey)
+                runGeminiReviewBlocking(apiKey, attachLossSnapBase64)
             } catch (t: Throwable) {
                 lastReviewStatus = "ERROR"
                 lastReviewError = t.message?.take(120) ?: "review_failed"
@@ -888,7 +1481,7 @@ class PaperFormulaLab(
         return JSONObject().put("ok", true).put("status", "RUNNING")
     }
 
-    private fun runGeminiReviewBlocking(apiKey: String) {
+    private fun runGeminiReviewBlocking(apiKey: String, manualLossImgBase64: String) {
         val model = getGeminiModel()
         val rounds = recorder.getRecentRoundsJson(45)
         if (rounds.length() < 8) {
@@ -897,16 +1490,24 @@ class PaperFormulaLab(
             return
         }
         val anomalies = recorder.getRecentAnomaliesJson(18)
+        val latestLoss = recorder.getLatestLossSnapshot(includeImageBase64 = manualLossImgBase64.isBlank())
+        val effImg = if (manualLossImgBase64.isNotBlank()) {
+            manualLossImgBase64
+        } else {
+            latestLoss?.optString("imageBase64", "") ?: ""
+        }
 
-        val prompt = buildResearchPrompt(rounds, anomalies)
+        val prompt = buildResearchPrompt(rounds, anomalies, latestLoss?.optString("sidecarText", "") ?: "")
+        val partsArr = JSONArray().apply {
+            put(JSONObject().put("text", prompt))
+            if (effImg.isNotBlank()) {
+                val (cleanB64, mime) = FeatureRecorder.stripImageDataUrl(effImg)
+                put(JSONObject().put("inlineData", JSONObject().put("mimeType", mime).put("data", cleanB64)))
+            }
+        }
+
         val reqBodyObj = JSONObject().apply {
-            put("contents", JSONArray().apply {
-                put(JSONObject().apply {
-                    put("parts", JSONArray().apply {
-                        put(JSONObject().put("text", prompt))
-                    })
-                })
-            })
+            put("contents", JSONArray().put(JSONObject().put("parts", partsArr)))
             put("generationConfig", JSONObject().apply {
                 put("temperature", 0.25)
                 put("maxOutputTokens", 1200)
@@ -948,38 +1549,13 @@ class PaperFormulaLab(
             val patterns = resultJson.optJSONArray("patternsFound") ?: JSONArray()
             val candObj = resultJson.optJSONObject("candidateFormula")
 
-            var addedCandId = ""
-            if (candObj != null) {
-                val seq: Int
-                synchronized(stateLock) {
-                    candidateSeq++
-                    seq = candidateSeq
-                }
-                val baseSpec = activeFormula
-                val parsedCand = parseFormulaJson(candObj, baseSpec).let { spec ->
-                    val safeId = spec.id.replace(Regex("[^a-zA-Z0-9_-]"), "").take(24)
-                    val finalId = if (safeId.isNotBlank() && safeId != baseSpec.id) safeId else "gem_r$seq"
-                    spec.copy(id = finalId)
-                }
-
-                synchronized(stateLock) {
-                    if (candidates.none { it.spec.id == parsedCand.id }) {
-                        if (candidates.size >= MAX_CANDIDATES) {
-                            val dropIdx = candidates.indexOfFirst { it.status == "UNDERPERFORMING" }
-                                .takeIf { it >= 0 } ?: 0
-                            candidates.removeAt(dropIdx)
-                        }
-                        candidates.add(CandidateState(parsedCand, "GEMINI", System.currentTimeMillis()))
-                        addedCandId = parsedCand.id
-                    }
-                }
-                if (addedCandId.isNotEmpty()) persistFormulaAndCandidatesSync()
-            }
+            val addedCandId = if (candObj != null) addCandidateFromJson(candObj, "GEMINI") else ""
 
             val reviewLog = JSONObject().apply {
                 put("ts", System.currentTimeMillis())
                 put("model", model)
                 put("roundsReviewed", rounds.length())
+                put("attachedLossSnap", effImg.isNotBlank())
                 put("addedCandidate", addedCandId)
                 put("analysis", analysis)
                 put("patterns", patterns)
@@ -988,7 +1564,7 @@ class PaperFormulaLab(
                 reviewHistory.addFirst(reviewLog)
                 while (reviewHistory.size > MAX_REVIEW_HISTORY) reviewHistory.removeLast()
             }
-            appendReviewJsonl(reviewLog.toString())
+            appendJsonl(FILE_REVIEWS, reviewLog.toString())
 
             lastReviewStatus = "OK"
             lastReviewSummary = if (addedCandId.isNotEmpty()) {
@@ -1000,7 +1576,7 @@ class PaperFormulaLab(
         }
     }
 
-    private fun buildResearchPrompt(rounds: JSONArray, anomalies: JSONArray): String {
+    private fun buildResearchPrompt(rounds: JSONArray, anomalies: JSONArray, lossSidecar: String): String {
         val status = getStatusJson()
         val cal = Calendar.getInstance(IST_TZ)
         val dayType = if (cal.get(Calendar.DAY_OF_WEEK) in listOf(Calendar.SATURDAY, Calendar.SUNDAY)) {
@@ -1012,19 +1588,23 @@ You are a quantitative microstructure researcher analyzing paper rounds for a 20
 
 Current session context:
 - DayType: $dayType
-- Break-even win rate at payoutMult=${activeFormula.payoutMult}: ${round2((1.0 / max(1.01, activeFormula.payoutMult)) * 100.0)}%
+- Default payoutMult=${activeFormula.payoutMult} (live rounds use dynamic multUp/multDown and evUp/evDown when available)
 - Active formula JSON: ${activeFormula.toJson()}
 - Active stats: ${status.optJSONObject("activeStats")}
 
 Field definitions (STRICT polarity):
 - BULL_ABSORB: positive dCvd5 (aggressive buying) but price stayed flat/down -> buyers absorbed at ask wall (bearish trap, negative weight moves signal DOWN).
 - BEAR_ABSORB: negative dCvd5 (aggressive selling) but price stayed flat/up -> sellers absorbed at bid wall (bullish trap, positive weight moves signal UP).
-- FAKE_UP_INTO_SELL: upward 3s pop into heavy 1.5s sell burst (bearish).
-- FAKE_DOWN_INTO_BUY: downward 3s drop into heavy 1.5s buy burst (bullish).
+- FAKE_UP_INTO_SELL / FAKE_DOWN_INTO_BUY: short pop into opposite burst.
 - pullB / pullA: bid / ask spoof wall pulled USD in last 2s.
+- addB / addA: resting bid / ask wall added USD in last 2s (wWallAdd).
+- fillB / fillA: resting bid / ask wall executed/eaten USD in last 2s (wWallFill).
 - liqL / liqS: long / short liquidation USD in last 5s.
 - pGap: predikPx - settlePx (negative means exchange moved UP ahead of Predik).
 - isWin: 1=win, 0=loss, -1=skip/flat/void.
+
+Latest LOSS forensic sidecar (if attached image present, inspect chart + multipliers too):
+${lossSidecar.take(1600).ifBlank { "none" }}
 
 Recent resolved rounds JSON (most recent first):
 $rounds
@@ -1033,8 +1613,8 @@ Recent resolved anomalies JSON (mv10s = price move 10s after anomaly):
 $anomalies
 
 Task:
-1) Identify concrete loss causes (e.g. weekend noise, fakeouts, low prints, wrong weight polarity, premature skip threshold).
-2) Suggest ONE refined candidate formula to test walk-forward on unseen rounds. Avoid extreme weights; tune modestly toward higher precision rather than over-trading.
+1) Identify concrete loss causes (weekend noise, fakeouts, low prints, wrong weight polarity, negative EV on asymmetric odds, premature skip threshold).
+2) Suggest ONE refined candidate formula to test walk-forward on unseen rounds.
 
 Respond ONLY with valid JSON matching this schema:
 {
@@ -1054,15 +1634,21 @@ Respond ONLY with valid JSON matching this schema:
     "wOfiZ": number (-4..4),
     "wBasis": number (-4..4),
     "wWallPull": number (-4..4),
+    "wWallAdd": number (-4..4),
+    "wWallFill": number (-4..4),
     "wLiq": number (-4..4),
     "wAbsorption": number (-4..4),
     "wFakeout": number (-4..4),
     "wCandle1s": number (-4..4),
+    "wCandle5s": number (-4..4),
     "wPredikGap": number (-4..4),
     "minScore": number (0.5..6.0),
     "weekendMinScoreBoost": number (0..3.0),
     "maxSpreadUsd": number (1..30),
-    "minPrintsPerSec": number (0.5..25)
+    "minPrintsPerSec": number (0.5..25),
+    "probK": number (0.05..1.5),
+    "useEvGate": boolean,
+    "minEv": number (-0.2..0.5)
   }
 }
         """.trimIndent()
@@ -1072,6 +1658,7 @@ Respond ONLY with valid JSON matching this schema:
         val f = activeFormula
         val candArr = JSONArray()
         val revArr = JSONArray()
+        val cmdArr = JSONArray()
         val activeStatsObj: JSONObject
         val phase: String
         val sigDir: String
@@ -1080,6 +1667,7 @@ Respond ONLY with valid JSON matching this schema:
         val settled: Int
         val rSince: Int
         val hasPending: Boolean
+        val pendingAct: JSONObject?
 
         synchronized(stateLock) {
             phase = currentRoundPhase
@@ -1089,6 +1677,7 @@ Respond ONLY with valid JSON matching this schema:
             settled = totalRoundsSettled
             rSince = roundsSinceReview
             hasPending = pendingRound != null
+            pendingAct = lastPendingAction
             activeStatsObj = JSONObject().apply {
                 put("overall", activeOverall.toJson())
                 put("weekday", activeWeekday.toJson())
@@ -1096,9 +1685,15 @@ Respond ONLY with valid JSON matching this schema:
             }
             candidates.forEach { candArr.put(it.toJson()) }
             reviewHistory.forEach { revArr.put(it) }
+            commandHistory.forEach { cmdArr.put(it) }
         }
 
-        val breakEvenPct = round2((1.0 / max(1.01, f.payoutMult)) * 100.0)
+        val effMult = activeOverall.avgMult(f.payoutMult)
+        val breakEvenPct = round2((1.0 / max(1.01, effMult)) * 100.0)
+        val liveBd = runCatching { JSONObject(lastLiveBreakdownJson) }.getOrDefault(JSONObject())
+        val lockBd = runCatching { JSONObject(lastLockBreakdownJson) }.getOrDefault(JSONObject())
+        val hasBak = File(resolveModulesDir(), FILE_FORMULA_BAK).exists()
+
         return JSONObject().apply {
             put("phase", phase)
             put("hasPendingRound", hasPending)
@@ -1111,6 +1706,9 @@ Respond ONLY with valid JSON matching this schema:
             put("reviewEveryRounds", f.reviewEveryRounds)
             put("breakEvenPct", breakEvenPct)
             put("activeFormula", f.toJson())
+            put("hasFormulaBackup", hasBak)
+            put("liveBreakdown", liveBd)
+            put("lockBreakdown", lockBd)
             put("activeStats", activeStatsObj)
             put("candidates", candArr)
             put("hasGeminiKey", readGeminiApiKey().isNotEmpty())
@@ -1120,7 +1718,14 @@ Respond ONLY with valid JSON matching this schema:
             put("lastReviewSummary", lastReviewSummary)
             put("lastReviewError", lastReviewError)
             put("recentReviews", revArr)
+            put("commandInFlight", commandInFlight.get())
+            put("lastCommandStatus", lastCommandStatus)
+            put("lastCommandError", lastCommandError)
+            put("recentCommands", cmdArr)
+            if (pendingAct != null) put("pendingGeminiAction", pendingAct)
+            put("uiCards", getUiCardsJson())
             put("moduleDir", resolveModulesDir().absolutePath)
+            put("hotModulesDir", resolveHotModulesDir().absolutePath)
         }
     }
 
@@ -1141,10 +1746,13 @@ Respond ONLY with valid JSON matching this schema:
             wOfiZ = optFiniteDouble(obj, "wOfiZ", base.wOfiZ, -4.0, 4.0),
             wBasis = optFiniteDouble(obj, "wBasis", base.wBasis, -4.0, 4.0),
             wWallPull = optFiniteDouble(obj, "wWallPull", base.wWallPull, -4.0, 4.0),
+            wWallAdd = optFiniteDouble(obj, "wWallAdd", base.wWallAdd, -4.0, 4.0),
+            wWallFill = optFiniteDouble(obj, "wWallFill", base.wWallFill, -4.0, 4.0),
             wLiq = optFiniteDouble(obj, "wLiq", base.wLiq, -4.0, 4.0),
             wAbsorption = optFiniteDouble(obj, "wAbsorption", base.wAbsorption, -4.0, 4.0),
             wFakeout = optFiniteDouble(obj, "wFakeout", base.wFakeout, -4.0, 4.0),
             wCandle1s = optFiniteDouble(obj, "wCandle1s", base.wCandle1s, -4.0, 4.0),
+            wCandle5s = optFiniteDouble(obj, "wCandle5s", base.wCandle5s, -4.0, 4.0),
             wPredikGap = optFiniteDouble(obj, "wPredikGap", base.wPredikGap, -4.0, 4.0),
             cvdScaleUsd = optFiniteDouble(obj, "cvdScaleUsd", base.cvdScaleUsd, 10_000.0, 5_000_000.0),
             burstScaleUsd = optFiniteDouble(obj, "burstScaleUsd", base.burstScaleUsd, 10_000.0, 5_000_000.0),
@@ -1159,17 +1767,23 @@ Respond ONLY with valid JSON matching this schema:
             minPrintsPerSec = optFiniteDouble(obj, "minPrintsPerSec", base.minPrintsPerSec, 0.0, 50.0),
             maxAllowedLagMs = optClampedInt(obj, "maxAllowedLagMs", base.maxAllowedLagMs.toInt(), 100, 3_000).toLong(),
             payoutMult = optFiniteDouble(obj, "payoutMult", base.payoutMult, 1.1, 3.0),
+            poolFeePct = optFiniteDouble(obj, "poolFeePct", base.poolFeePct, 0.0, 0.25),
+            probK = optFiniteDouble(obj, "probK", base.probK, 0.05, 1.5),
+            useEvGate = if (obj.has("useEvGate")) obj.optBoolean("useEvGate", base.useEvGate) else base.useEvGate,
+            minEv = optFiniteDouble(obj, "minEv", base.minEv, -0.25, 0.6),
+            allowAsymmetricEv = if (obj.has("allowAsymmetricEv")) obj.optBoolean("allowAsymmetricEv", base.allowAsymmetricEv) else base.allowAsymmetricEv,
+            autoApplyGeminiSafe = if (obj.has("autoApplyGeminiSafe")) obj.optBoolean("autoApplyGeminiSafe", base.autoApplyGeminiSafe) else base.autoApplyGeminiSafe,
             flatEpsilonUsd = optFiniteDouble(obj, "flatEpsilonUsd", base.flatEpsilonUsd, 0.0, 5.0),
             clockOffsetSec = optClampedInt(obj, "clockOffsetSec", base.clockOffsetSec, -29, 29),
             lockDurationMs = optClampedInt(obj, "lockDurationMs", base.lockDurationMs.toInt(), 3_000, 60_000).toLong(),
-            autoPromote = obj.optBoolean("autoPromote", base.autoPromote),
+            autoPromote = if (obj.has("autoPromote")) obj.optBoolean("autoPromote", base.autoPromote) else base.autoPromote,
             minEvalRounds = optClampedInt(obj, "minEvalRounds", base.minEvalRounds, 10, 500),
             minEdgeMargin = optFiniteDouble(obj, "minEdgeMargin", base.minEdgeMargin, 0.0, 0.25),
             reviewEveryRounds = optClampedInt(obj, "reviewEveryRounds", base.reviewEveryRounds, 10, 200)
         )
     }
 
-    private fun resolveModulesDir(): File {
+    private fun resolveSubDir(sub: String): File {
         val canTryExternal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
@@ -1177,7 +1791,7 @@ Respond ONLY with valid JSON matching this schema:
         }
         if (canTryExternal) {
             try {
-                val extDir = File(Environment.getExternalStorageDirectory(), "Documents/VAL_OS/val_modules")
+                val extDir = File(Environment.getExternalStorageDirectory(), "Documents/VAL_OS/$sub")
                 if ((extDir.exists() || extDir.mkdirs()) && extDir.isDirectory) {
                     val probe = File(extDir, ".lab_probe")
                     if (probe.createNewFile() || probe.exists()) {
@@ -1188,11 +1802,25 @@ Respond ONLY with valid JSON matching this schema:
             } catch (_: Throwable) {
             }
         }
-        return File(context.filesDir, "val_modules").apply { mkdirs() }
+        return File(context.filesDir, sub).apply { mkdirs() }
+    }
+
+    private fun resolveModulesDir(): File = resolveSubDir("val_modules")
+    private fun resolveHotModulesDir(): File = resolveSubDir("modules")
+
+    private fun saveFormulaBackup() {
+        try {
+            val dir = resolveModulesDir()
+            val cur = File(dir, FILE_FORMULA)
+            val text = if (cur.exists()) cur.readText(Charsets.UTF_8) else activeFormula.toJson().toString(2)
+            writeTextSafe(File(dir, FILE_FORMULA_BAK), text)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun ensureModuleFilesAndLoad() {
         val dir = resolveModulesDir()
+        resolveHotModulesDir() // ensure Documents/VAL_OS/modules/ exists
         val formulaFile = File(dir, FILE_FORMULA)
         if (formulaFile.exists()) {
             try {
@@ -1214,17 +1842,14 @@ Respond ONLY with valid JSON matching this schema:
                     val item = arr.optJSONObject(i) ?: continue
                     val specObj = item.optJSONObject("spec") ?: continue
                     val spec = parseFormulaJson(specObj, activeFormula)
-                    val overall = readBucket(item.optJSONObject("overall"))
-                    val weekday = readBucket(item.optJSONObject("weekday"))
-                    val weekend = readBucket(item.optJSONObject("weekend"))
                     loaded.add(
                         CandidateState(
                             spec = spec,
                             source = item.optString("source", "SAVED"),
                             createdTs = item.optLong("createdTs", System.currentTimeMillis()),
-                            overall = overall,
-                            weekday = weekday,
-                            weekend = weekend,
+                            overall = readBucket(item.optJSONObject("overall")),
+                            weekday = readBucket(item.optJSONObject("weekday")),
+                            weekend = readBucket(item.optJSONObject("weekend")),
                             status = item.optString("status", "TESTING")
                         )
                     )
@@ -1247,7 +1872,11 @@ Respond ONLY with valid JSON matching this schema:
             wins = obj.optInt("wins", 0).coerceAtLeast(0),
             losses = obj.optInt("losses", 0).coerceAtLeast(0),
             skips = obj.optInt("skips", 0).coerceAtLeast(0),
-            netUnits = obj.optDouble("netUnits", 0.0).let { if (it.isFinite()) it else 0.0 }
+            netUnits = obj.optDouble("netUnits", 0.0).let { if (it.isFinite()) it else 0.0 },
+            multSum = obj.optDouble("avgMult", 0.0).let { avg ->
+                val res = (obj.optInt("wins", 0) + obj.optInt("losses", 0)).coerceAtLeast(0)
+                if (avg.isFinite() && avg > 1.0 && res > 0) avg * res else 0.0
+            }
         )
     }
 
@@ -1269,12 +1898,12 @@ Respond ONLY with valid JSON matching this schema:
         writeTextSafe(File(dir, FILE_CANDIDATES), cText)
     }
 
-    private fun appendReviewJsonl(line: String) {
+    private fun appendJsonl(fileName: String, line: String) {
         try {
-            val f = File(resolveModulesDir(), FILE_REVIEWS)
+            val f = File(resolveModulesDir(), fileName)
             f.appendText(line.replace("\n", " ") + "\n", Charsets.UTF_8)
         } catch (t: Throwable) {
-            Log.w(TAG, "appendReviewJsonl failed", t)
+            Log.w(TAG, "appendJsonl failed: $fileName", t)
         }
     }
 
