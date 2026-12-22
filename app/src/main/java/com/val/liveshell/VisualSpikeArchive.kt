@@ -258,7 +258,6 @@ class VisualSpikeArchive(context: Context) {
     private val released = AtomicBoolean(false)
 
     // Single background writer thread (bounded RAM queue ONLY prevents tablet OOM; disk never deletes)
-    private val archiveQueue = LinkedBlockingQueue<ArchiveTask>(RAM_QUEUE_MAX_TASKS)
     private val archiveExecutor = ThreadPoolExecutor(
         1,
         1,
@@ -1429,8 +1428,8 @@ class VisualSpikeArchive(context: Context) {
             vis.doubleWickVisualFlag
 
         val interval = if (hotWindow) HOT_WINDOW_INTERVAL_MS else captureIntervalMs
-        return anchor.predikDetected || anchor.aggrDetected
-            && (timestampMs - lastArchiveQueuedMs) >= interval
+        return (anchor.predikDetected || anchor.aggrDetected) &&
+            (timestampMs - lastArchiveQueuedMs) >= interval
     }
 
     private fun enqueueArchiveTask(
@@ -1444,7 +1443,7 @@ class VisualSpikeArchive(context: Context) {
         tag: String,
         timestampMs: Long
     ): Boolean {
-        if (archiveQueue.size >= RAM_QUEUE_MAX_TASKS - 2) {
+        if (archiveExecutor.queue.size >= RAM_QUEUE_MAX_TASKS - 2) {
             droppedForOomGuard.incrementAndGet()
             return false
         }
