@@ -639,6 +639,10 @@ class VALBridge(
             put("lanIp", ips.optString("lanIp", ""))
             put("tailscaleIp", ips.optString("tailscaleIp", ""))
             put("coreService", VALCoreService.isRunning)
+            put("predikLab", VALCoreService.predikLabEnabled)
+            put("predikFeedRunning", VALCoreService.predikFeedRunning)
+            put("predikFeedValid", VALCoreService.lastFeedValid)
+            put("settlePx", VALCoreService.lastSettlePrice)
             put("accessibility", VALAccessibilityService.instance != null)
             put("notifications", VALNotificationService.instance != null)
             put("overlay", overlayManager.isShowing())
@@ -686,6 +690,82 @@ class VALBridge(
     fun copyToClipboard(text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("VAL", text))
+    }
+
+    // ==================== 19. PREDIK-LAB (PAPER OBSERVATION ENGINE) ====================
+    @JavascriptInterface
+    fun predikGetStatus(): String = VALCoreService.getPredikStatusJson()
+
+    @JavascriptInterface
+    fun predikGetRounds(limit: Int): String = VALCoreService.getPredikRoundsJson(limit.coerceIn(1, 500))
+
+    @JavascriptInterface
+    fun predikGetAnomalies(limit: Int): String = VALCoreService.getPredikAnomaliesJson(limit.coerceIn(1, 300))
+
+    @JavascriptInterface
+    fun predikGetSnapshots(limit: Int): String = VALCoreService.getPredikSnapshotsJson(limit.coerceIn(1, 400))
+
+    @JavascriptInterface
+    fun predikGetFormula(): String = VALCoreService.getActiveFormulaJson()
+
+    @JavascriptInterface
+    fun predikApplyFormula(rawJson: String): String = VALCoreService.applyFormulaJson(rawJson)
+
+    @JavascriptInterface
+    fun predikReloadFormula(): String = VALCoreService.reloadFormulaFromDisk()
+
+    @JavascriptInterface
+    fun predikPromoteCandidate(formulaId: String): String = VALCoreService.promoteFormulaCandidate(formulaId)
+
+    @JavascriptInterface
+    fun predikSetGeminiConfig(apiKey: String, model: String): String {
+        return VALCoreService.setGeminiConfig(apiKey, model.ifBlank { null })
+    }
+
+    @JavascriptInterface
+    fun predikClearGeminiKey(): String = VALCoreService.clearGeminiKey()
+
+    @JavascriptInterface
+    fun predikTriggerGeminiReview(): String = VALCoreService.triggerGeminiReview()
+
+    @JavascriptInterface
+    fun predikUpdateObservation(
+        price: Double,
+        phase: String,
+        remainingMs: Long,
+        poolUp: Double,
+        poolDown: Double,
+        roundId: String
+    ): Boolean {
+        VALCoreService.updatePredikObservation(price, phase, remainingMs, poolUp, poolDown, roundId)
+        return VALCoreService.instance != null
+    }
+
+    @JavascriptInterface
+    fun predikSetSettleVenue(venueKey: String): String = VALCoreService.updateFeedVenue(venueKey)
+
+    @JavascriptInterface
+    fun predikResetSession(): String = VALCoreService.resetPredikSession()
+
+    @JavascriptInterface
+    fun predikSetActive(enabled: Boolean): String {
+        if (VALCoreService.instance != null) {
+            return VALCoreService.setPredikLabActive(enabled)
+        }
+        if (enabled) {
+            runCatching {
+                val intent = Intent(context, VALCoreService::class.java).apply {
+                    action = VALCoreService.ACTION_PREDIK_START
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+            return """{"ok":true,"starting":true}"""
+        }
+        return """{"ok":false,"error":"SERVICE_STOPPED"}"""
     }
 
     fun shutdown() {
