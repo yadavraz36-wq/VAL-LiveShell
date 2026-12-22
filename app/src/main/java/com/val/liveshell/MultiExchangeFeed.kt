@@ -9,8 +9,11 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Collections
+import java.util.Locale
+import java.util.TimeZone
 import java.util.TreeMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -23,12 +26,13 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * VAL OS — predik-lab native 4-venue market microstructure stream.
- * Venues: Binance Futures, Binance Spot, Bybit Linear, OKX Swap.
+ * VAL OS — predik-lab native aggr-style multi-exchange microstructure stream.
+ * Core L2+Trade+Liq venues (4): Binance Futures, Binance Spot, Bybit Linear, OKX Swap.
+ * Extra aggr Tape+Liq venues (6): Binance COIN-M, Bybit Inverse, Coinbase, Bitstamp, Deribit, BitMEX.
  * Public read-only WebSockets only (no API keys, no order execution).
  *
- * Emits a MarketSnapshot every 250ms (4 snapshots/sec) to listeners.
- * Includes automatic settle-venue fallback if primary venue has no live price.
+ * Emits a lightweight MarketSnapshot every 250ms (4/sec) and exposes full 1s/5s OHLCV bars,
+ * synced CVD series, trade tape, and liquidation tape via getChartAndTapeJson().
  */
 class MultiExchangeFeed(
     private val listener: Listener
@@ -38,11 +42,17 @@ class MultiExchangeFeed(
         fun onVenueState(venue: String, connected: Boolean, detail: String)
     }
 
-    enum class Venue(val key: String) {
-        BINANCE_FUT("bf"),
-        BINANCE_SPOT("bs"),
-        BYBIT_LIN("bb"),
-        OKX_SWAP("okx");
+    enum class Venue(val key: String, val hasBook: Boolean) {
+        BINANCE_FUT("bf", true),
+        BINANCE_SPOT("bs", true),
+        BYBIT_LIN("bb", true),
+        OKX_SWAP("okx", true),
+        BINANCE_CM("bcm", false),
+        BYBIT_INV("bbi", false),
+        COINBASE_SPOT("cb", false),
+        BITSTAMP_SPOT("bst", false),
+        DERIBIT_PERP("db", false),
+        BITMEX_PERP("bm", false);
 
         companion object {
             fun fromKey(k: String): Venue =
@@ -60,7 +70,10 @@ class MultiExchangeFeed(
         val fakeoutClusterUsd1500ms: Double = 120_000.0,
         val maxSilenceMs: Long = 1_500L,
         val maxLagSpikeMs: Long = 500L,
-        val okxSwapCtValBtc: Double = 0.01
+        val okxSwapCtValBtc: Double = 0.01,
+        val tapeMinUsd: Double = 50_000.0,
+        val liqMinUsd: Double = 35_000.0,
+        val enableExtraVenues: Boolean = true
     )
 
     data class BookSummary(
@@ -122,6 +135,57 @@ class MultiExchangeFeed(
         }
     }
 
+    data class OhlcvBar(
+        val secEpoch: Long,
+        val open: Double,
+        val high: Double,
+        val low: Double,
+        val close: Double,
+        val aggBuyUsd: Double,
+        val aggSellUsd: Double,
+        val prints: Int,
+        val cvdClose: Double
+    ) {
+        val range: Double get() = max(0.0, high - low)
+        val body: Double get() = abs(close - open)
+        val upperWick: Double get() = max(0.0, high - max(open, close))
+        val lowerWick: Double get() = max(0.0, min(open, close) - low)
+        val bodyRatio: Double get() = if (range > 0.0) body / range else 0.0
+
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("sec", secEpoch)
+            put("o", round2(open))
+            put("h", round2(high))
+            put("l", round2(low))
+            put("c", round2(close))
+            put("buyUsd", aggBuyUsd.toLong())
+            put("sellUsd", aggSellUsd.toLong())
+            put("n", prints)
+            put("bodyR", round4(bodyRatio))
+            put("uWick", round2(upperWick))
+            put("lWick", round2(lowerWick))
+            put("cvd", cvdClose.toLong())
+        }
+    }
+
+    data class TapeItem(
+        val tsMs: Long,
+        val venue: String,
+        val price: Double,
+        val usd: Double,
+        val isBuy: Boolean,
+        val isLiq: Boolean = false
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("ts", tsMs)
+            put("v", venue)
+            put("px", round2(price))
+            put("usd", usd.toLong())
+            put("buy", isBuy)
+            if (isLiq) put("liq", true)
+        }
+    }
+
     data class MarketSnapshot(
         val tsMs: Long,
         val settleVenue: String,
@@ -167,7 +231,18 @@ class MultiExchangeFeed(
         val primaryBook: BookSummary,
         val venueObi: Map<String, Double>,
         val activeCandle: Candle1s?,
-        val prevCandle: Candle1s?
+        val prevCandle: Candle1s?,
+        val wallAddedBidUsd2s: Double = 0.0,
+        val wallAddedAskUsd2s: Double = 0.0,
+        val wallFilledBidUsd2s: Double = 0.0,
+        val wallFilledAskUsd2s: Double = 0.0,
+        val activeCandle5s: OhlcvBar? = null,
+        val prevCandle5s: OhlcvBar? = null,
+        val extraVenuesConnected: Int = 0,
+        val tapeTop: List<TapeItem> = emptyList(),
+        val liqTop: List<TapeItem> = emptyList(),
+        val tapeMinUsd: Double = 50_000.0,
+        val liqMinUsd: Double = 35_000.0
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("ts", tsMs)
@@ -213,6 +288,10 @@ class MultiExchangeFeed(
             put("liqN5", liqCount5s)
             put("pullB", wallPulledBidUsd2s.toLong())
             put("pullA", wallPulledAskUsd2s.toLong())
+            put("addB", wallAddedBidUsd2s.toLong())
+            put("addA", wallAddedAskUsd2s.toLong())
+            put("fillB", wallFilledBidUsd2s.toLong())
+            put("fillA", wallFilledAskUsd2s.toLong())
             put("mv1", round2(priceMove1s))
             put("mv3", round2(priceMove3s))
             put("mv5", round2(priceMove5s))
@@ -229,6 +308,17 @@ class MultiExchangeFeed(
             })
             if (activeCandle != null) put("c1Now", activeCandle.toJson())
             if (prevCandle != null) put("c1Prev", prevCandle.toJson())
+            if (activeCandle5s != null) put("c5Now", activeCandle5s.toJson())
+            if (prevCandle5s != null) put("c5Prev", prevCandle5s.toJson())
+            put("extraConn", extraVenuesConnected)
+            put("tapeMin", tapeMinUsd.toLong())
+            put("liqMin", liqMinUsd.toLong())
+            if (tapeTop.isNotEmpty()) {
+                put("tapeTop", JSONArray().apply { tapeTop.forEach { put(it.toJson()) } })
+            }
+            if (liqTop.isNotEmpty()) {
+                put("liqTop", JSONArray().apply { liqTop.forEach { put(it.toJson()) } })
+            }
         }
     }
 
@@ -248,16 +338,22 @@ class MultiExchangeFeed(
         val isLongLiq: Boolean
     )
 
-    private data class PullRec(
+    private data class WallEventRec(
         val elapsedMs: Long,
         val venue: Venue,
         val isBid: Boolean,
-        val usd: Double
+        val usd: Double,
+        val kind: Int // 0 = PULL, 1 = ADD, 2 = FILL
     )
 
     private data class PointRec(
         val elapsedMs: Long,
         val value: Double
+    )
+
+    private data class CvdSecPoint(
+        val secEpoch: Long,
+        val cvd: Double
     )
 
     private class VenueRuntime(val venue: Venue) {
@@ -292,14 +388,60 @@ class MultiExchangeFeed(
         private const val URL_OKX_PUB =
             "wss://ws.okx.com:8443/ws/v5/public"
 
+        // Extra aggr-style BTC markets
+        private const val URL_BINANCE_CM =
+            "wss://dstream.binance.com/stream?streams=btcusd_perp@aggTrade/btcusd_perp@forceOrder"
+        private const val URL_BYBIT_INV =
+            "wss://stream.bybit.com/v5/public/inverse"
+        private const val URL_COINBASE =
+            "wss://ws-feed.exchange.coinbase.com"
+        private const val URL_BITSTAMP =
+            "wss://ws.bitstamp.net"
+        private const val URL_DERIBIT =
+            "wss://www.deribit.com/ws/api/v2"
+        private const val URL_BITMEX =
+            "wss://ws.bitmex.com/realtime?subscribe=trade:XBTUSD,liquidation:XBTUSD"
+
         private const val EMIT_INTERVAL_MS = 250L
         private const val HEARTBEAT_INTERVAL_SEC = 20L
         private const val TRADE_RETENTION_MS = 10_000L
         private const val LIQ_RETENTION_MS = 10_000L
-        private const val PULL_RETENTION_MS = 3_000L
+        private const val WALL_RETENTION_MS = 3_000L
         private const val HISTORY_RETENTION_MS = 35_000L
         private const val OFI_RETENTION_MS = 60_000L
         private const val OKX_MAX_LEVELS = 60
+
+        private const val MAX_BARS_1S = 180
+        private const val MAX_BARS_5S = 120
+        private const val MAX_TAPE_TRADES = 120
+        private const val MAX_TAPE_LIQS = 60
+        private const val TAPE_TRADE_FLOOR_USD = 10_000.0
+        private const val TAPE_LIQ_FLOOR_USD = 5_000.0
+
+        private const val WALL_PULL = 0
+        private const val WALL_ADD = 1
+        private const val WALL_FILL = 2
+
+        private val isoUtcFmt = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat =
+                SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+        }
+
+        private fun parseIsoUtcMs(raw: String): Long {
+            if (raw.length < 19) return 0L
+            return try {
+                val base = raw.substring(0, 19)
+                val frac = if (raw.length > 20 && raw[19] == '.') {
+                    val digits = raw.substring(20).takeWhile { it.isDigit() }
+                    digits.padEnd(3, '0').substring(0, 3)
+                } else "000"
+                isoUtcFmt.get()?.parse("${base}.${frac}Z")?.time ?: 0L
+            } catch (_: Throwable) {
+                0L
+            }
+        }
 
         private fun round2(v: Double): Double =
             if (v.isFinite()) kotlin.math.round(v * 100.0) / 100.0 else 0.0
@@ -327,20 +469,50 @@ class MultiExchangeFeed(
     // Protected by `lock`
     private val trades = ArrayDeque<TradeRec>()
     private val liqs = ArrayDeque<LiqRec>()
-    private val pulls = ArrayDeque<PullRec>()
+    private val wallEvents = ArrayDeque<WallEventRec>()
     private val settlePxHistory = ArrayDeque<PointRec>()
     private val cvdHistory = ArrayDeque<PointRec>()
     private val ofiHistory = ArrayDeque<PointRec>()
+
+    private val bars1sHist = ArrayDeque<OhlcvBar>()
+    private val bars5sHist = ArrayDeque<OhlcvBar>()
+    private val cvd1sHist = ArrayDeque<CvdSecPoint>()
+    private val recentTape = ArrayDeque<TapeItem>()
+    private val recentLiqTape = ArrayDeque<TapeItem>()
+
     private var cvdTotal: Double = 0.0
     private var curCandle: Candle1s? = null
     private var prevCandle: Candle1s? = null
+    private var curBar1s: OhlcvBar? = null
+    private var curBar5s: OhlcvBar? = null
+    private var prevBar5s: OhlcvBar? = null
     @Volatile private var activeSettleVenue: Venue = Venue.BINANCE_FUT
 
     fun isRunning(): Boolean = running.get()
 
     fun updateConfig(newConfig: FeedConfig) {
+        val prevExtra = config.enableExtraVenues
         config = newConfig
         activeSettleVenue = newConfig.settleVenue
+        if (running.get() && prevExtra != newConfig.enableExtraVenues) {
+            toggleExtraVenuesInternal(newConfig.enableExtraVenues)
+        }
+    }
+
+    fun updateTapeThresholds(tapeMinUsd: Double, liqMinUsd: Double, bigTradeUsd: Double = config.bigTradeUsd) {
+        config = config.copy(
+            tapeMinUsd = tapeMinUsd.coerceIn(TAPE_TRADE_FLOOR_USD, 10_000_000.0),
+            liqMinUsd = liqMinUsd.coerceIn(TAPE_LIQ_FLOOR_USD, 5_000_000.0),
+            bigTradeUsd = bigTradeUsd.coerceIn(5_000.0, 5_000_000.0)
+        )
+    }
+
+    fun setExtraVenuesEnabled(enabled: Boolean) {
+        val prev = config.enableExtraVenues
+        config = config.copy(enableExtraVenues = enabled)
+        if (running.get() && prev != enabled) {
+            toggleExtraVenuesInternal(enabled)
+        }
     }
 
     fun getConfig(): FeedConfig = config
@@ -352,7 +524,12 @@ class MultiExchangeFeed(
         }
         scheduler = exec
 
-        Venue.values().forEach { connectVenue(it) }
+        val cfg = config
+        Venue.values().forEach { v ->
+            if (v.hasBook || cfg.enableExtraVenues) {
+                connectVenue(v)
+            }
+        }
 
         exec.scheduleAtFixedRate({
             if (!running.get()) return@scheduleAtFixedRate
@@ -371,16 +548,7 @@ class MultiExchangeFeed(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
-        runtimes.values.forEach { rt ->
-            rt.reconnectFuture?.cancel(false)
-            rt.reconnectFuture = null
-            rt.connected = false
-            try {
-                rt.socket?.close(1000, "predik-lab pause")
-            } catch (_: Throwable) {
-            }
-            rt.socket = null
-        }
+        runtimes.values.forEach { rt -> closeVenueSocket(rt, "predik-lab pause") }
         scheduler?.shutdownNow()
         scheduler = null
     }
@@ -389,15 +557,132 @@ class MultiExchangeFeed(
         synchronized(lock) {
             trades.clear()
             liqs.clear()
-            pulls.clear()
+            wallEvents.clear()
             settlePxHistory.clear()
             cvdHistory.clear()
             ofiHistory.clear()
+            bars1sHist.clear()
+            bars5sHist.clear()
+            cvd1sHist.clear()
+            recentTape.clear()
+            recentLiqTape.clear()
             cvdTotal = 0.0
             curCandle = null
             prevCandle = null
+            curBar1s = null
+            curBar5s = null
+            prevBar5s = null
             runtimes.values.forEach { it.cvd = 0.0 }
         }
+    }
+
+    /**
+     * On-demand payload for aggr-style 1s/5s candlestick chart, CVD curve, and filtered tapes.
+     * Kept separate from 250ms MarketSnapshot.toJson() to avoid WebView GC stalls.
+     */
+    fun getChartAndTapeJson(
+        max1s: Int = 120,
+        max5s: Int = 80,
+        maxTape: Int = 40,
+        maxLiqs: Int = 25,
+        minTapeUsd: Double = -1.0,
+        minLiqUsd: Double = -1.0
+    ): JSONObject {
+        val cfg = config
+        val effTapeMin = if (minTapeUsd >= 0.0) minTapeUsd else cfg.tapeMinUsd
+        val effLiqMin = if (minLiqUsd >= 0.0) minLiqUsd else cfg.liqMinUsd
+
+        val out1s = JSONArray()
+        val out5s = JSONArray()
+        val outCvd = JSONArray()
+        val outTape = JSONArray()
+        val outLiqs = JSONArray()
+        val sv: String
+        val cvdNow: Double
+
+        synchronized(lock) {
+            sv = activeSettleVenue.key
+            cvdNow = cvdTotal
+
+            val list1s = ArrayList<OhlcvBar>(bars1sHist.size + 1)
+            list1s.addAll(bars1sHist)
+            curBar1s?.let { list1s.add(it) }
+            val start1s = max(0, list1s.size - max1s.coerceIn(10, MAX_BARS_1S))
+            for (i in start1s until list1s.size) out1s.put(list1s[i].toJson())
+
+            val list5s = ArrayList<OhlcvBar>(bars5sHist.size + 1)
+            list5s.addAll(bars5sHist)
+            curBar5s?.let { list5s.add(it) }
+            val start5s = max(0, list5s.size - max5s.coerceIn(10, MAX_BARS_5S))
+            for (i in start5s until list5s.size) out5s.put(list5s[i].toJson())
+
+            val listCvd = ArrayList<CvdSecPoint>(cvd1sHist.size + 1)
+            listCvd.addAll(cvd1sHist)
+            curBar1s?.let { listCvd.add(CvdSecPoint(it.secEpoch, it.cvdClose)) }
+            val startC = max(0, listCvd.size - max1s.coerceIn(10, MAX_BARS_1S))
+            for (i in startC until listCvd.size) {
+                val pt = listCvd[i]
+                outCvd.put(JSONObject().put("sec", pt.secEpoch).put("cvd", pt.cvd.toLong()))
+            }
+
+            // Tape & liq newest-first
+            val tCap = maxTape.coerceIn(5, MAX_TAPE_TRADES)
+            var tCount = 0
+            val tIter = recentTape.descendingIterator()
+            while (tIter.hasNext() && tCount < tCap) {
+                val item = tIter.next()
+                if (item.usd >= effTapeMin) {
+                    outTape.put(item.toJson())
+                    tCount++
+                }
+            }
+
+            val lCap = maxLiqs.coerceIn(5, MAX_TAPE_LIQS)
+            var lCount = 0
+            val lIter = recentLiqTape.descendingIterator()
+            while (lIter.hasNext() && lCount < lCap) {
+                val item = lIter.next()
+                if (item.usd >= effLiqMin) {
+                    outLiqs.put(item.toJson())
+                    lCount++
+                }
+            }
+        }
+
+        return JSONObject().apply {
+            put("ts", System.currentTimeMillis())
+            put("sv", sv)
+            put("cvd", cvdNow.toLong())
+            put("tapeMin", effTapeMin.toLong())
+            put("liqMin", effLiqMin.toLong())
+            put("bars1s", out1s)
+            put("bars5s", out5s)
+            put("cvd1s", outCvd)
+            put("tape", outTape)
+            put("liqs", outLiqs)
+        }
+    }
+
+    private fun toggleExtraVenuesInternal(enable: Boolean) {
+        Venue.values().filter { !it.hasBook }.forEach { v ->
+            val rt = runtimes.getValue(v)
+            if (enable) {
+                if (rt.socket == null) connectVenue(v)
+            } else {
+                closeVenueSocket(rt, "extra venues disabled")
+            }
+        }
+    }
+
+    private fun closeVenueSocket(rt: VenueRuntime, reason: String) {
+        rt.reconnectFuture?.cancel(false)
+        rt.reconnectFuture = null
+        rt.connected = false
+        try {
+            rt.socket?.close(1000, reason)
+        } catch (_: Throwable) {
+        }
+        rt.socket = null
     }
 
     private fun pickEffectiveSettleVenue(nowElapsed: Long, cfg: FeedConfig): Venue {
@@ -406,30 +691,43 @@ class MultiExchangeFeed(
         if (preferred.connected && preferred.lastPrice > 0.0 && prefSil <= cfg.maxSilenceMs * 2) {
             return cfg.settleVenue
         }
-        val fallbackOrder = listOf(cfg.settleVenue, Venue.BINANCE_SPOT, Venue.BYBIT_LIN, Venue.OKX_SWAP, Venue.BINANCE_FUT)
-            .distinct()
-        for (v in fallbackOrder) {
+        val bookOrder = listOf(
+            cfg.settleVenue,
+            Venue.BINANCE_SPOT,
+            Venue.BINANCE_FUT,
+            Venue.BYBIT_LIN,
+            Venue.OKX_SWAP
+        ).distinct()
+        for (v in bookOrder) {
             val rt = runtimes.getValue(v)
             val sil = if (rt.lastTradeElapsedMs > 0L) nowElapsed - rt.lastTradeElapsedMs else 99_999L
-            if (rt.connected && rt.lastPrice > 0.0 && sil <= cfg.maxSilenceMs * 4) {
-                return v
-            }
+            if (rt.connected && rt.lastPrice > 0.0 && sil <= cfg.maxSilenceMs * 4) return v
         }
-        for (v in fallbackOrder) {
+        for (v in bookOrder) {
+            if (runtimes.getValue(v).lastPrice > 0.0) return v
+        }
+        for (v in Venue.values()) {
             val rt = runtimes.getValue(v)
-            if (rt.lastPrice > 0.0) return v
+            if (rt.connected && rt.lastPrice > 0.0) return v
         }
         return cfg.settleVenue
     }
 
     private fun connectVenue(venue: Venue) {
         if (!running.get()) return
+        if (!venue.hasBook && !config.enableExtraVenues) return
         val rt = runtimes.getValue(venue)
         val url = when (venue) {
             Venue.BINANCE_FUT -> URL_BINANCE_FUT
             Venue.BINANCE_SPOT -> URL_BINANCE_SPOT
             Venue.BYBIT_LIN -> URL_BYBIT_LIN
             Venue.OKX_SWAP -> URL_OKX_PUB
+            Venue.BINANCE_CM -> URL_BINANCE_CM
+            Venue.BYBIT_INV -> URL_BYBIT_INV
+            Venue.COINBASE_SPOT -> URL_COINBASE
+            Venue.BITSTAMP_SPOT -> URL_BITSTAMP
+            Venue.DERIBIT_PERP -> URL_DERIBIT
+            Venue.BITMEX_PERP -> URL_BITMEX
         }
         try {
             rt.socket?.cancel()
@@ -444,24 +742,30 @@ class MultiExchangeFeed(
         rt.lastError = reason
         listener.onVenueState(venue.key, false, reason)
         if (!running.get()) return
+        if (!venue.hasBook && !config.enableExtraVenues) return
         val exec = scheduler ?: return
         val attempt = min(rt.reconnectAttempt + 1, 6)
         rt.reconnectAttempt = attempt
         val delayMs = min(15_000L, 500L shl attempt)
         rt.reconnectFuture?.cancel(false)
         rt.reconnectFuture = exec.schedule({
-            if (running.get()) connectVenue(venue)
+            if (running.get() && (venue.hasBook || config.enableExtraVenues)) connectVenue(venue)
         }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     private fun sendAppHeartbeats() {
-        val bb = runtimes.getValue(Venue.BYBIT_LIN)
-        if (bb.connected) {
-            try { bb.socket?.send("""{"op":"ping"}""") } catch (_: Throwable) {}
+        listOf(Venue.BYBIT_LIN, Venue.BYBIT_INV).forEach { v ->
+            val rt = runtimes.getValue(v)
+            if (rt.connected) try { rt.socket?.send("""{"op":"ping"}""") } catch (_: Throwable) {}
         }
-        val okx = runtimes.getValue(Venue.OKX_SWAP)
-        if (okx.connected) {
-            try { okx.socket?.send("ping") } catch (_: Throwable) {}
+        runtimes.getValue(Venue.OKX_SWAP).let { rt ->
+            if (rt.connected) try { rt.socket?.send("ping") } catch (_: Throwable) {}
+        }
+        runtimes.getValue(Venue.DERIBIT_PERP).let { rt ->
+            if (rt.connected) try { rt.socket?.send("""{"jsonrpc":"2.0","id":99,"method":"public/test"}""") } catch (_: Throwable) {}
+        }
+        runtimes.getValue(Venue.BITMEX_PERP).let { rt ->
+            if (rt.connected) try { rt.socket?.send("ping") } catch (_: Throwable) {}
         }
     }
 
@@ -472,16 +776,29 @@ class MultiExchangeFeed(
                 rt.reconnectAttempt = 0
                 rt.lastError = ""
                 rt.lastRecvElapsedMs = SystemClock.elapsedRealtime()
-                when (venue) {
-                    Venue.BYBIT_LIN -> {
-                        val sub = """{"op":"subscribe","args":["publicTrade.BTCUSDT","orderbook.50.BTCUSDT","allLiquidation.BTCUSDT"]}"""
-                        webSocket.send(sub)
+                try {
+                    when (venue) {
+                        Venue.BYBIT_LIN -> webSocket.send(
+                            """{"op":"subscribe","args":["publicTrade.BTCUSDT","orderbook.50.BTCUSDT","allLiquidation.BTCUSDT"]}"""
+                        )
+                        Venue.BYBIT_INV -> webSocket.send(
+                            """{"op":"subscribe","args":["publicTrade.BTCUSD","allLiquidation.BTCUSD"]}"""
+                        )
+                        Venue.OKX_SWAP -> webSocket.send(
+                            """{"op":"subscribe","args":[{"channel":"trades","instId":"BTC-USDT-SWAP"},{"channel":"books","instId":"BTC-USDT-SWAP"},{"channel":"liquidation-orders","instType":"SWAP"}]}"""
+                        )
+                        Venue.COINBASE_SPOT -> webSocket.send(
+                            """{"type":"subscribe","product_ids":["BTC-USD"],"channels":["matches"]}"""
+                        )
+                        Venue.BITSTAMP_SPOT -> webSocket.send(
+                            """{"event":"bts:subscribe","data":{"channel":"live_trades_btcusd"}}"""
+                        )
+                        Venue.DERIBIT_PERP -> webSocket.send(
+                            """{"jsonrpc":"2.0","id":1,"method":"public/subscribe","params":{"channels":["trades.BTC-PERPETUAL.100ms"]}}"""
+                        )
+                        else -> Unit
                     }
-                    Venue.OKX_SWAP -> {
-                        val sub = """{"op":"subscribe","args":[{"channel":"trades","instId":"BTC-USDT-SWAP"},{"channel":"books","instId":"BTC-USDT-SWAP"},{"channel":"liquidation-orders","instType":"SWAP"}]}"""
-                        webSocket.send(sub)
-                    }
-                    else -> Unit
+                } catch (_: Throwable) {
                 }
                 listener.onVenueState(venue.key, true, "connected")
             }
@@ -490,14 +807,27 @@ class MultiExchangeFeed(
                 val nowElapsed = SystemClock.elapsedRealtime()
                 val nowWall = System.currentTimeMillis()
                 rt.lastRecvElapsedMs = nowElapsed
+                if (text == "pong" || text == "ping") return
                 try {
                     when (venue) {
                         Venue.BINANCE_FUT, Venue.BINANCE_SPOT ->
-                            handleBinance(venue, rt, text, nowElapsed, nowWall)
+                            handleBinance(venue, rt, text, nowElapsed, nowWall, isCoinM = false)
+                        Venue.BINANCE_CM ->
+                            handleBinance(venue, rt, text, nowElapsed, nowWall, isCoinM = true)
                         Venue.BYBIT_LIN ->
-                            handleBybit(rt, text, nowElapsed, nowWall)
+                            handleBybit(venue, rt, text, nowElapsed, nowWall, isInverseUsd = false)
+                        Venue.BYBIT_INV ->
+                            handleBybit(venue, rt, text, nowElapsed, nowWall, isInverseUsd = true)
                         Venue.OKX_SWAP ->
                             handleOkx(rt, text, nowElapsed, nowWall)
+                        Venue.COINBASE_SPOT ->
+                            handleCoinbase(rt, text, nowElapsed, nowWall)
+                        Venue.BITSTAMP_SPOT ->
+                            handleBitstamp(rt, text, nowElapsed, nowWall)
+                        Venue.DERIBIT_PERP ->
+                            handleDeribit(rt, text, nowElapsed, nowWall)
+                        Venue.BITMEX_PERP ->
+                            handleBitmex(rt, text, nowElapsed, nowWall)
                     }
                 } catch (t: Throwable) {
                     rt.lastError = t.message?.take(60) ?: "parse_err"
@@ -532,7 +862,8 @@ class MultiExchangeFeed(
         rt: VenueRuntime,
         raw: String,
         nowElapsed: Long,
-        nowWall: Long
+        nowWall: Long,
+        isCoinM: Boolean
     ) {
         val root = JSONObject(raw)
         val stream = root.optString("stream")
@@ -540,11 +871,13 @@ class MultiExchangeFeed(
         when {
             stream.contains("@aggTrade") || data.optString("e") == "aggTrade" -> {
                 val px = data.optString("p").toDoubleOrNull() ?: return
-                val qty = data.optString("q").toDoubleOrNull() ?: return
+                val qRaw = data.optString("q").toDoubleOrNull() ?: return
                 val exTs = data.optLong("T", data.optLong("E", 0L))
                 val isBuy = !data.optBoolean("m", false)
                 recordLag(rt, exTs, nowWall)
-                onTrade(venue, rt, px, qty, isBuy, nowElapsed, nowWall)
+                val usd = if (isCoinM) qRaw * 100.0 else px * qRaw
+                val qtyBtc = if (px > 0.0) usd / px else 0.0
+                onTrade(venue, rt, px, qtyBtc, isBuy, nowElapsed, nowWall)
             }
             stream.contains("@depth") || data.has("b") || data.has("bids") -> {
                 val exTs = data.optLong("E", 0L)
@@ -567,16 +900,24 @@ class MultiExchangeFeed(
                 val o = data.optJSONObject("o") ?: return
                 val ap = o.optString("ap").toDoubleOrNull() ?: 0.0
                 val px = if (ap > 0.0) ap else (o.optString("p").toDoubleOrNull() ?: return)
-                val qty = o.optString("q").toDoubleOrNull() ?: return
+                val qRaw = o.optString("q").toDoubleOrNull() ?: return
                 val exTs = o.optLong("T", data.optLong("E", 0L))
                 val isLongLiq = o.optString("S").equals("SELL", ignoreCase = true)
                 recordLag(rt, exTs, nowWall)
-                onLiquidation(venue, px, px * qty, isLongLiq, nowElapsed)
+                val usd = if (isCoinM) qRaw * 100.0 else px * qRaw
+                onLiquidation(venue, px, usd, isLongLiq, nowElapsed, nowWall)
             }
         }
     }
 
-    private fun handleBybit(rt: VenueRuntime, raw: String, nowElapsed: Long, nowWall: Long) {
+    private fun handleBybit(
+        venue: Venue,
+        rt: VenueRuntime,
+        raw: String,
+        nowElapsed: Long,
+        nowWall: Long,
+        isInverseUsd: Boolean
+    ) {
         val root = JSONObject(raw)
         if (root.has("op")) {
             if (root.has("success") && !root.optBoolean("success", true)) {
@@ -594,9 +935,10 @@ class MultiExchangeFeed(
                 for (i in 0 until arr.length()) {
                     val item = arr.optJSONObject(i) ?: continue
                     val px = item.optString("p").toDoubleOrNull() ?: continue
-                    val qty = item.optString("v").toDoubleOrNull() ?: continue
+                    val vRaw = item.optString("v").toDoubleOrNull() ?: continue
+                    val qtyBtc = if (isInverseUsd) (if (px > 0.0) vRaw / px else 0.0) else vRaw
                     val isBuy = item.optString("S").equals("Buy", ignoreCase = true)
-                    onTrade(Venue.BYBIT_LIN, rt, px, qty, isBuy, nowElapsed, nowWall)
+                    onTrade(venue, rt, px, qtyBtc, isBuy, nowElapsed, nowWall)
                 }
             }
             topic.startsWith("orderbook") -> {
@@ -616,26 +958,32 @@ class MultiExchangeFeed(
                 val arr = root.optJSONArray("data")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
-                        parseBybitLiqItem(arr.optJSONObject(i), nowElapsed)
+                        parseBybitLiqItem(venue, arr.optJSONObject(i), isInverseUsd, nowElapsed, nowWall)
                     }
                 } else {
-                    parseBybitLiqItem(root.optJSONObject("data"), nowElapsed)
+                    parseBybitLiqItem(venue, root.optJSONObject("data"), isInverseUsd, nowElapsed, nowWall)
                 }
             }
         }
     }
 
-    private fun parseBybitLiqItem(item: JSONObject?, nowElapsed: Long) {
+    private fun parseBybitLiqItem(
+        venue: Venue,
+        item: JSONObject?,
+        isInverseUsd: Boolean,
+        nowElapsed: Long,
+        nowWall: Long
+    ) {
         if (item == null) return
         val px = item.optString("p", item.optString("price")).toDoubleOrNull() ?: return
-        val qty = item.optString("v", item.optString("size")).toDoubleOrNull() ?: return
+        val vRaw = item.optString("v", item.optString("size")).toDoubleOrNull() ?: return
         val side = item.optString("S", item.optString("side"))
         val isLongLiq = side.equals("Sell", ignoreCase = true)
-        onLiquidation(Venue.BYBIT_LIN, px, px * qty, isLongLiq, nowElapsed)
+        val usd = if (isInverseUsd) vRaw else px * vRaw
+        onLiquidation(venue, px, usd, isLongLiq, nowElapsed, nowWall)
     }
 
     private fun handleOkx(rt: VenueRuntime, raw: String, nowElapsed: Long, nowWall: Long) {
-        if (raw == "pong") return
         val root = JSONObject(raw)
         val event = root.optString("event")
         if (event == "error") {
@@ -697,8 +1045,83 @@ class MultiExchangeFeed(
                             else -> d.optString("side").equals("sell", ignoreCase = true)
                         }
                         recordLag(rt, exTs, nowWall)
-                        onLiquidation(Venue.OKX_SWAP, px, px * szContracts * ctVal, isLongLiq, nowElapsed)
+                        onLiquidation(Venue.OKX_SWAP, px, px * szContracts * ctVal, isLongLiq, nowElapsed, nowWall)
                     }
+                }
+            }
+        }
+    }
+
+    private fun handleCoinbase(rt: VenueRuntime, raw: String, nowElapsed: Long, nowWall: Long) {
+        val root = JSONObject(raw)
+        if (root.optString("type") != "match") return
+        val px = root.optString("price").toDoubleOrNull() ?: return
+        val sz = root.optString("size").toDoubleOrNull() ?: return
+        // Coinbase reports maker side: "sell" means taker BUY lifted the ask
+        val isBuy = root.optString("side").equals("sell", ignoreCase = true)
+        val exTs = parseIsoUtcMs(root.optString("time"))
+        if (exTs > 0L) recordLag(rt, exTs, nowWall)
+        onTrade(Venue.COINBASE_SPOT, rt, px, sz, isBuy, nowElapsed, nowWall)
+    }
+
+    private fun handleBitstamp(rt: VenueRuntime, raw: String, nowElapsed: Long, nowWall: Long) {
+        val root = JSONObject(raw)
+        if (root.optString("event") != "trade") return
+        val data = root.optJSONObject("data") ?: return
+        val px = data.optDouble("price", Double.NaN).let { if (it.isFinite()) it else data.optString("price").toDoubleOrNull() ?: return }
+        val amt = data.optDouble("amount", Double.NaN).let { if (it.isFinite()) it else data.optString("amount").toDoubleOrNull() ?: return }
+        val isBuy = data.optInt("type", 0) == 0
+        val tsSec = data.optString("timestamp").toLongOrNull() ?: 0L
+        if (tsSec > 0L) recordLag(rt, tsSec * 1000L, nowWall)
+        onTrade(Venue.BITSTAMP_SPOT, rt, px, amt, isBuy, nowElapsed, nowWall)
+    }
+
+    private fun handleDeribit(rt: VenueRuntime, raw: String, nowElapsed: Long, nowWall: Long) {
+        val root = JSONObject(raw)
+        if (root.optString("method") != "subscription") return
+        val data = root.optJSONObject("params")?.optJSONArray("data") ?: return
+        for (i in 0 until data.length()) {
+            val item = data.optJSONObject(i) ?: continue
+            val px = item.optDouble("price", Double.NaN)
+            val amountUsd = item.optDouble("amount", Double.NaN)
+            if (!px.isFinite() || !amountUsd.isFinite() || px <= 0.0 || amountUsd <= 0.0) continue
+            val dir = item.optString("direction")
+            val isBuy = dir.equals("buy", ignoreCase = true)
+            val exTs = item.optLong("timestamp", 0L)
+            if (exTs > 0L) recordLag(rt, exTs, nowWall)
+            onTrade(Venue.DERIBIT_PERP, rt, px, amountUsd / px, isBuy, nowElapsed, nowWall)
+            if (item.optString("liquidation").isNotEmpty()) {
+                onLiquidation(Venue.DERIBIT_PERP, px, amountUsd, !isBuy, nowElapsed, nowWall)
+            }
+        }
+    }
+
+    private fun handleBitmex(rt: VenueRuntime, raw: String, nowElapsed: Long, nowWall: Long) {
+        val root = JSONObject(raw)
+        if (root.optString("action") != "insert") return
+        val table = root.optString("table")
+        val data = root.optJSONArray("data") ?: return
+        when (table) {
+            "trade" -> {
+                for (i in 0 until data.length()) {
+                    val item = data.optJSONObject(i) ?: continue
+                    val px = item.optDouble("price", Double.NaN)
+                    val usdSize = item.optDouble("size", Double.NaN)
+                    if (!px.isFinite() || !usdSize.isFinite() || px <= 0.0 || usdSize <= 0.0) continue
+                    val isBuy = item.optString("side").equals("Buy", ignoreCase = true)
+                    val exTs = parseIsoUtcMs(item.optString("timestamp"))
+                    if (exTs > 0L) recordLag(rt, exTs, nowWall)
+                    onTrade(Venue.BITMEX_PERP, rt, px, usdSize / px, isBuy, nowElapsed, nowWall)
+                }
+            }
+            "liquidation" -> {
+                for (i in 0 until data.length()) {
+                    val item = data.optJSONObject(i) ?: continue
+                    val px = item.optDouble("price", Double.NaN)
+                    val usdSize = item.optDouble("leavesQty", Double.NaN)
+                    if (!px.isFinite() || !usdSize.isFinite() || px <= 0.0 || usdSize <= 0.0) continue
+                    val isLongLiq = item.optString("side").equals("Sell", ignoreCase = true)
+                    onLiquidation(Venue.BITMEX_PERP, px, usdSize, isLongLiq, nowElapsed, nowWall)
                 }
             }
         }
@@ -725,16 +1148,45 @@ class MultiExchangeFeed(
             trades.addLast(TradeRec(nowElapsed, venue, price, usd, isBuy))
             trimTrades(nowElapsed)
 
+            if (usd >= TAPE_TRADE_FLOOR_USD) {
+                recentTape.addLast(TapeItem(nowWall, venue.key, price, usd, isBuy, isLiq = false))
+                while (recentTape.size > MAX_TAPE_TRADES) recentTape.removeFirst()
+            }
+
             cvdHistory.addLast(PointRec(nowElapsed, cvdTotal))
             trimHistory(cvdHistory, nowElapsed, HISTORY_RETENTION_MS)
 
             val effSettle = pickEffectiveSettleVenue(nowElapsed, config)
             activeSettleVenue = effSettle
 
+            val secEpoch = nowWall / 1000L
+            val sec5Epoch = (secEpoch / 5L) * 5L
+
+            // Accumulate aggregated multi-venue volume + CVD into active 1s & 5s chart bars
+            val b1 = curBar1s
+            if (b1 != null && b1.secEpoch == secEpoch) {
+                curBar1s = b1.copy(
+                    aggBuyUsd = b1.aggBuyUsd + if (isBuy) usd else 0.0,
+                    aggSellUsd = b1.aggSellUsd + if (!isBuy) usd else 0.0,
+                    prints = b1.prints + 1,
+                    cvdClose = cvdTotal
+                )
+            }
+            val b5 = curBar5s
+            if (b5 != null && b5.secEpoch == sec5Epoch) {
+                curBar5s = b5.copy(
+                    aggBuyUsd = b5.aggBuyUsd + if (isBuy) usd else 0.0,
+                    aggSellUsd = b5.aggSellUsd + if (!isBuy) usd else 0.0,
+                    prints = b5.prints + 1,
+                    cvdClose = cvdTotal
+                )
+            }
+
             if (venue == effSettle) {
                 settlePxHistory.addLast(PointRec(nowElapsed, price))
                 trimHistory(settlePxHistory, nowElapsed, HISTORY_RETENTION_MS)
-                val secEpoch = nowWall / 1000L
+
+                // Existing Candle1s (pure settle-venue shape for PaperFormulaLab)
                 val c = curCandle
                 if (c == null || c.secEpoch != secEpoch) {
                     if (c != null) prevCandle = c
@@ -758,6 +1210,63 @@ class MultiExchangeFeed(
                         prints = c.prints + 1
                     )
                 }
+
+                // Upgraded 1s OHLCV bar (settle OHLC + aggregated multi-venue volume + CVD)
+                val ob1 = curBar1s
+                if (ob1 == null || ob1.secEpoch != secEpoch) {
+                    if (ob1 != null) {
+                        bars1sHist.addLast(ob1)
+                        while (bars1sHist.size > MAX_BARS_1S) bars1sHist.removeFirst()
+                        cvd1sHist.addLast(CvdSecPoint(ob1.secEpoch, ob1.cvdClose))
+                        while (cvd1sHist.size > MAX_BARS_1S) cvd1sHist.removeFirst()
+                    }
+                    curBar1s = OhlcvBar(
+                        secEpoch = secEpoch,
+                        open = price,
+                        high = price,
+                        low = price,
+                        close = price,
+                        aggBuyUsd = if (isBuy) usd else 0.0,
+                        aggSellUsd = if (!isBuy) usd else 0.0,
+                        prints = 1,
+                        cvdClose = cvdTotal
+                    )
+                } else {
+                    curBar1s = ob1.copy(
+                        high = max(ob1.high, price),
+                        low = min(ob1.low, price),
+                        close = price,
+                        cvdClose = cvdTotal
+                    )
+                }
+
+                // Upgraded 5s OHLCV bar
+                val ob5 = curBar5s
+                if (ob5 == null || ob5.secEpoch != sec5Epoch) {
+                    if (ob5 != null) {
+                        prevBar5s = ob5
+                        bars5sHist.addLast(ob5)
+                        while (bars5sHist.size > MAX_BARS_5S) bars5sHist.removeFirst()
+                    }
+                    curBar5s = OhlcvBar(
+                        secEpoch = sec5Epoch,
+                        open = price,
+                        high = price,
+                        low = price,
+                        close = price,
+                        aggBuyUsd = if (isBuy) usd else 0.0,
+                        aggSellUsd = if (!isBuy) usd else 0.0,
+                        prints = 1,
+                        cvdClose = cvdTotal
+                    )
+                } else {
+                    curBar5s = ob5.copy(
+                        high = max(ob5.high, price),
+                        low = min(ob5.low, price),
+                        close = price,
+                        cvdClose = cvdTotal
+                    )
+                }
             }
         }
     }
@@ -767,12 +1276,19 @@ class MultiExchangeFeed(
         price: Double,
         usd: Double,
         isLongLiq: Boolean,
-        nowElapsed: Long
+        nowElapsed: Long,
+        nowWall: Long
     ) {
         if (price <= 0.0 || usd <= 0.0) return
         synchronized(lock) {
             liqs.addLast(LiqRec(nowElapsed, venue, price, usd, isLongLiq))
             trimLiqs(nowElapsed)
+
+            if (usd >= TAPE_LIQ_FLOOR_USD) {
+                // Long liq -> forced sell (isBuy=false); Short liq -> forced buy (isBuy=true)
+                recentLiqTape.addLast(TapeItem(nowWall, venue.key, price, usd, isBuy = !isLongLiq, isLiq = true))
+                while (recentLiqTape.size > MAX_TAPE_LIQS) recentLiqTape.removeFirst()
+            }
         }
     }
 
@@ -789,6 +1305,7 @@ class MultiExchangeFeed(
         val wallMin = cfg.wallThresholdUsd
 
         synchronized(lock) {
+            val hadPrevBook = rt.prevBidUsd.isNotEmpty() || rt.prevAskUsd.isNotEmpty()
             rt.prevBidUsd.clear()
             rt.prevAskUsd.clear()
             var count = 0
@@ -819,10 +1336,12 @@ class MultiExchangeFeed(
             val mid = if (bestBid > 0.0 && bestAsk > 0.0) (bestBid + bestAsk) * 0.5 else 0.0
             if (mid <= 0.0) return
 
-            val band = mid * 0.0015
-            detectWallPull(rt.venue, true, rt.prevBidUsd, rt.bids, mid, band, wallMin, nowElapsed)
-            detectWallPull(rt.venue, false, rt.prevAskUsd, rt.asks, mid, band, wallMin, nowElapsed)
-            trimPulls(nowElapsed)
+            if (hadPrevBook || rt.prevBidUsd.isNotEmpty() || rt.prevAskUsd.isNotEmpty()) {
+                val band = mid * 0.0015
+                detectWallActivity(rt.venue, true, rt.prevBidUsd, rt.bids, mid, band, wallMin, nowElapsed)
+                detectWallActivity(rt.venue, false, rt.prevAskUsd, rt.asks, mid, band, wallMin, nowElapsed)
+                trimWallEvents(nowElapsed)
+            }
         }
     }
 
@@ -844,7 +1363,7 @@ class MultiExchangeFeed(
         }
     }
 
-    private fun detectWallPull(
+    private fun detectWallActivity(
         venue: Venue,
         isBid: Boolean,
         prevMap: Map<Double, Double>,
@@ -854,6 +1373,7 @@ class MultiExchangeFeed(
         wallMin: Double,
         nowElapsed: Long
     ) {
+        // 1) Detect resting walls pulled (spoof) vs filled (executed)
         for ((p, prevUsd) in prevMap) {
             if (prevUsd < wallMin) continue
             if (abs(p - mid) > band) continue
@@ -869,9 +1389,27 @@ class MultiExchangeFeed(
                 if (!isBid && !t.isBuy) continue
                 if (abs(t.price - p) <= 15.0) filledUsd += t.usd
             }
+            val effFilled = min(droppedUsd, filledUsd)
+            if (effFilled >= wallMin * 0.25) {
+                wallEvents.addLast(WallEventRec(nowElapsed, venue, isBid, effFilled, WALL_FILL))
+            }
             val spoofUsd = droppedUsd - filledUsd
             if (spoofUsd >= wallMin * 0.5) {
-                pulls.addLast(PullRec(nowElapsed, venue, isBid, spoofUsd))
+                wallEvents.addLast(WallEventRec(nowElapsed, venue, isBid, spoofUsd, WALL_PULL))
+            }
+        }
+
+        // 2) Detect newly placed resting limit walls inside the active band
+        var checked = 0
+        for ((p, q) in currBook) {
+            if (++checked > 25) break
+            if (abs(p - mid) > band) continue
+            val newUsd = p * q
+            if (newUsd < wallMin) continue
+            val prevUsd = prevMap[p] ?: 0.0
+            val addedUsd = newUsd - prevUsd
+            if (addedUsd >= wallMin * 0.5 && prevUsd < newUsd * 0.45) {
+                wallEvents.addLast(WallEventRec(nowElapsed, venue, isBid, addedUsd, WALL_ADD))
             }
         }
     }
@@ -926,8 +1464,10 @@ class MultiExchangeFeed(
         val cvdByV = LinkedHashMap<String, Double>()
         val vObi = LinkedHashMap<String, Double>()
 
-        var connectedCount = 0
-        var maxLag = 0L
+        var coreConnectedCount = 0
+        var extraConnectedCount = 0
+        var maxCoreLag = 0L
+        var anyMaxLag = 0L
         var buy500 = 0.0
         var sell500 = 0.0
         var buy1500 = 0.0
@@ -942,6 +1482,10 @@ class MultiExchangeFeed(
         var liqN5 = 0
         var pullB2 = 0.0
         var pullA2 = 0.0
+        var addB2 = 0.0
+        var addA2 = 0.0
+        var fillB2 = 0.0
+        var fillA2 = 0.0
         val cvdSnap: Double
         val dCvd3: Double
         val dCvd5: Double
@@ -956,17 +1500,22 @@ class MultiExchangeFeed(
         val primaryBook: BookSummary
         val cNow: Candle1s?
         val cPrev: Candle1s?
+        val b5Now: OhlcvBar?
+        val b5Prev: OhlcvBar?
         val ofiZ: Double
+        val topTape = ArrayList<TapeItem>(3)
+        val topLiq = ArrayList<TapeItem>(2)
 
         synchronized(lock) {
             trimTrades(nowElapsed)
             trimLiqs(nowElapsed)
-            trimPulls(nowElapsed)
+            trimWallEvents(nowElapsed)
             trimHistory(cvdHistory, nowElapsed, HISTORY_RETENTION_MS)
             trimHistory(settlePxHistory, nowElapsed, HISTORY_RETENTION_MS)
 
             for (v in Venue.values()) {
                 val rt = runtimes.getValue(v)
+                if (!v.hasBook && !cfg.enableExtraVenues && !rt.connected && rt.lastPrice <= 0.0) continue
                 vPrices[v.key] = rt.lastPrice
                 vConn[v.key] = rt.connected
                 val sil = if (rt.lastRecvElapsedMs > 0L) nowElapsed - rt.lastRecvElapsedMs else 99_999L
@@ -974,10 +1523,17 @@ class MultiExchangeFeed(
                 vLag[v.key] = rt.lastAdjustedLagMs
                 vErr[v.key] = rt.lastError
                 cvdByV[v.key] = rt.cvd
-                val b = summarizeBook(rt)
-                vObi[v.key] = b.obi20
-                if (rt.connected && sil <= cfg.maxSilenceMs) connectedCount++
-                if (rt.lastAdjustedLagMs > maxLag) maxLag = rt.lastAdjustedLagMs
+
+                if (v.hasBook) {
+                    if (rt.bids.isNotEmpty() && rt.asks.isNotEmpty()) {
+                        vObi[v.key] = summarizeBook(rt).obi20
+                    }
+                    if (rt.connected && sil <= cfg.maxSilenceMs) coreConnectedCount++
+                    if (rt.connected && rt.lastAdjustedLagMs > maxCoreLag) maxCoreLag = rt.lastAdjustedLagMs
+                } else {
+                    if (rt.connected && sil <= cfg.maxSilenceMs * 4) extraConnectedCount++
+                }
+                if (rt.connected && rt.lastAdjustedLagMs > anyMaxLag) anyMaxLag = rt.lastAdjustedLagMs
             }
 
             effSettleVenue = pickEffectiveSettleVenue(nowElapsed, cfg)
@@ -988,6 +1544,8 @@ class MultiExchangeFeed(
             cvdSnap = cvdTotal
             cNow = curCandle
             cPrev = prevCandle
+            b5Now = curBar5s
+            b5Prev = prevBar5s
 
             for (t in trades) {
                 val age = nowElapsed - t.elapsedMs
@@ -1015,10 +1573,25 @@ class MultiExchangeFeed(
                 }
             }
 
-            for (p in pulls) {
-                if (nowElapsed - p.elapsedMs <= 2_000L) {
-                    if (p.isBid) pullB2 += p.usd else pullA2 += p.usd
+            for (w in wallEvents) {
+                if (nowElapsed - w.elapsedMs <= 2_000L) {
+                    when (w.kind) {
+                        WALL_PULL -> if (w.isBid) pullB2 += w.usd else pullA2 += w.usd
+                        WALL_ADD -> if (w.isBid) addB2 += w.usd else addA2 += w.usd
+                        WALL_FILL -> if (w.isBid) fillB2 += w.usd else fillA2 += w.usd
+                    }
                 }
+            }
+
+            var iter = recentTape.descendingIterator()
+            while (iter.hasNext() && topTape.size < 3) {
+                val item = iter.next()
+                if (item.usd >= cfg.tapeMinUsd) topTape.add(item)
+            }
+            iter = recentLiqTape.descendingIterator()
+            while (iter.hasNext() && topLiq.size < 2) {
+                val item = iter.next()
+                if (item.usd >= cfg.liqMinUsd) topLiq.add(item)
             }
 
             dCvd3 = deltaSince(cvdHistory, cvdSnap, nowElapsed, 3_000L)
@@ -1055,21 +1628,29 @@ class MultiExchangeFeed(
         val bsPx = vPrices[Venue.BINANCE_SPOT.key] ?: 0.0
         val spotPerpBasis = if (bfPx > 0.0 && bsPx > 0.0) bfPx - bsPx else 0.0
 
-        val activePrices = vPrices.values.filter { it > 0.0 }
-        val leadLagSpread = if (activePrices.size >= 2) {
-            (activePrices.maxOrNull() ?: 0.0) - (activePrices.minOrNull() ?: 0.0)
+        val activeCorePrices = listOf(
+            vPrices[Venue.BINANCE_FUT.key] ?: 0.0,
+            vPrices[Venue.BINANCE_SPOT.key] ?: 0.0,
+            vPrices[Venue.BYBIT_LIN.key] ?: 0.0,
+            vPrices[Venue.OKX_SWAP.key] ?: 0.0
+        ).filter { it > 0.0 }
+        val leadLagSpread = if (activeCorePrices.size >= 2) {
+            (activeCorePrices.maxOrNull() ?: 0.0) - (activeCorePrices.minOrNull() ?: 0.0)
         } else 0.0
 
         val settleRt = runtimes.getValue(effSettleVenue)
         val settleSil = vSil[effSettleVenue.key] ?: 99_999L
+        val totalConn = coreConnectedCount + extraConnectedCount
         val invalidReason = when {
             !settleRt.connected -> "SETTLE_DISCONNECTED"
             settlePx <= 0.0 -> "NO_SETTLE_PRICE"
             settleSil > cfg.maxSilenceMs -> "SETTLE_STALE_${settleSil}ms"
-            connectedCount < 2 -> "TOO_FEW_VENUES_$connectedCount"
+            totalConn < 2 -> "TOO_FEW_VENUES_$totalConn"
             settleRt.lastAdjustedLagMs > cfg.maxLagSpikeMs -> "SETTLE_LAG_${settleRt.lastAdjustedLagMs}ms"
             else -> ""
         }
+
+        val maxLag = if (coreConnectedCount > 0) maxCoreLag else anyMaxLag
 
         return MarketSnapshot(
             tsMs = nowWall,
@@ -1116,12 +1697,23 @@ class MultiExchangeFeed(
             primaryBook = primaryBook,
             venueObi = vObi,
             activeCandle = cNow,
-            prevCandle = cPrev
+            prevCandle = cPrev,
+            wallAddedBidUsd2s = addB2,
+            wallAddedAskUsd2s = addA2,
+            wallFilledBidUsd2s = fillB2,
+            wallFilledAskUsd2s = fillA2,
+            activeCandle5s = b5Now,
+            prevCandle5s = b5Prev,
+            extraVenuesConnected = extraConnectedCount,
+            tapeTop = topTape,
+            liqTop = topLiq,
+            tapeMinUsd = cfg.tapeMinUsd,
+            liqMinUsd = cfg.liqMinUsd
         )
     }
 
     private fun deltaSince(q: ArrayDeque<PointRec>, currentVal: Double, nowElapsed: Long, windowMs: Long): Double {
-        if (q.isEmpty() || currentVal == 0.0 && q.peekFirst()?.value == 0.0) return 0.0
+        if (q.isEmpty() || (currentVal == 0.0 && q.peekFirst()?.value == 0.0)) return 0.0
         val target = nowElapsed - windowMs
         var baseline = q.peekFirst()?.value ?: return 0.0
         for (pt in q) {
@@ -1157,9 +1749,9 @@ class MultiExchangeFeed(
         }
     }
 
-    private fun trimPulls(nowElapsed: Long) {
-        while (pulls.isNotEmpty() && nowElapsed - pulls.peekFirst()!!.elapsedMs > PULL_RETENTION_MS) {
-            pulls.removeFirst()
+    private fun trimWallEvents(nowElapsed: Long) {
+        while (wallEvents.isNotEmpty() && nowElapsed - wallEvents.peekFirst()!!.elapsedMs > WALL_RETENTION_MS) {
+            wallEvents.removeFirst()
         }
     }
 
