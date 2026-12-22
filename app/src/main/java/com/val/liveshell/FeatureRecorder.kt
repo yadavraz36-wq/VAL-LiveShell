@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
@@ -25,11 +26,15 @@ import kotlin.math.round
 import kotlin.math.sqrt
 
 /**
- * VAL OS — predik-lab persistent microstructure recorder (SQLite WAL).
- * Stores 250ms snapshots in batched transactions, tracks rolling baseline
- * Z-scores (up to 10h warmup) to mark unusual moves/anomalies, auto-resolves
- * 10s post-anomaly price outcomes, logs paper rounds with full breakdown/EV,
- * and vaults forensic screenshot + JSON state sidecars for loss reviews.
+ * VAL OS v5.0 — Persistent microstructure recorder & zero-auto-delete archive DB (SQLite WAL).
+ *
+ * Preserves full Build #34 API compatibility while adding:
+ * - Zero auto-delete lock: never deletes screenshots, forensics, rounds, anomalies,
+ *   or snapshots while edge80Achieved == false (low-space warning only via StatFs).
+ * - Unified ms clock columns (lock_epoch_ms, rel_to_lock_ms), mausam tags,
+ *   sync/tab flags, visual spike/tape speed fields, and Binance MTF stats.
+ * - Standalone `challenger_shadow` append-only audit table for SHADOW / LAB tracking.
+ * - Native v5.0 adapters for ControlEngineV5 & VisualSpikeArchive.
  */
 class FeatureRecorder(
     private val context: Context
@@ -46,7 +51,11 @@ class FeatureRecorder(
         val multUp: Double = 0.0,
         val multDown: Double = 0.0,
         val recentOutcomes: String = "",
-        val targetPrice: Double = 0.0
+        val targetPrice: Double = 0.0,
+        // v5.0 trailing optional fields (preserves Build #34 callers)
+        val tabSeconds: Int = 10,
+        val synced: Boolean = false,
+        val lockEpochMs: Long = 0L
     ) {
         fun isFresh(nowElapsed: Long = SystemClock.elapsedRealtime(), maxAgeMs: Long = 2_500L): Boolean =
             price > 0.0 && updatedElapsedMs > 0L && (nowElapsed - updatedElapsedMs) <= maxAgeMs
@@ -93,7 +102,18 @@ class FeatureRecorder(
         val evDown: Double = 0.0,
         val breakdownJson: String = "{}",
         val snapshotPath: String = "",
-        val recentOutcomes: String = ""
+        val recentOutcomes: String = "",
+        // v5.0 trailing optional fields
+        val mausam: String = "CLEAR",
+        val relToLockMs: Long = -2_000L,
+        val synced: Boolean = true,
+        val tabSeconds: Int = 10,
+        val visualSpeedPx: Double = 0.0,
+        val visualRetrace: Double = 0.0,
+        val tapeScrollNorm: Double = 0.0,
+        val challengerSide: String = "NONE",
+        val challengerZoneId: String = "",
+        val challengerRelation: String = ""
     )
 
     private data class QueuedSnapshot(
@@ -103,7 +123,13 @@ class FeatureRecorder(
         val triggerAnomaly: Boolean,
         val multUp: Double,
         val multDown: Double,
-        val targetPrice: Double
+        val targetPrice: Double,
+        val mausam: String,
+        val relToLockMs: Long,
+        val tabSeconds: Int,
+        val visSpeedPx: Double,
+        val visRetrace: Double,
+        val tapeScrollNorm: Double
     )
 
     private data class PendingAnomaly(
@@ -162,10 +188,13 @@ class FeatureRecorder(
         private const val MAX_QUEUE_SIZE = 240
         private const val ANOMALY_COOLDOWN_MS = 2_500L
         private const val ANOMALY_RESOLVE_MS = 10_000L
+
+        // Retention constants apply ONLY if autoDeleteEnabled is explicitly unlocked after ~80% edge
         private const val SNAPSHOT_RETENTION_MS = 48L * 60L * 60L * 1000L
         private const val LONG_RETENTION_MS = 14L * 24L * 60L * 60L * 1000L
         private const val BASELINE_WARMUP_MS = 10L * 60L * 60L * 1000L
         private const val MAX_FORENSIC_ITEMS = 200
+        private const val LOW_FREE_SPACE_WARN_BYTES = 1_500L * 1024L * 1024L // 1.5 GB warn only
         private val IST_TZ: TimeZone = TimeZone.getTimeZone("Asia/Kolkata")
 
         private fun safeNum(v: Double): Double = if (v.isFinite()) v else 0.0
@@ -210,6 +239,16 @@ class FeatureRecorder(
     private val pullStats = RollingStats()
     private val gapStats = RollingStats()
 
+    // v5.0 Archive safety locks (STRICT zero auto-delete until audited ~80% edge)
+    @Volatile private var autoDeleteEnabled: Boolean = false
+    @Volatile private var edge80Achieved: Boolean = false
+    @Volatile private var lastPruneStatus: String = "ZERO_AUTO_DELETE_LOCK"
+    @Volatile private var activeMausam: String = "CLEAR"
+    @Volatile private var latestVisualSpeedPx: Double = 0.0
+    @Volatile private var latestVisualRetrace: Double = 0.0
+    @Volatile private var latestTapeScrollNorm: Double = 0.0
+    @Volatile private var latestVisualUpdatedWallMs: Long = 0L
+
     @Volatile private var predikObs: PredikObs = PredikObs()
     @Volatile private var lastAnomalyElapsedMs: Long = 0L
     @Volatile private var lastAnomalyTag: String = "NONE"
@@ -221,6 +260,7 @@ class FeatureRecorder(
     private val droppedSnapshots = AtomicLong(0L)
     private val anomalyCountSession = AtomicLong(0L)
     private val roundsLoggedSession = AtomicLong(0L)
+    private val challengerLoggedSession = AtomicLong(0L)
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
@@ -250,7 +290,7 @@ class FeatureRecorder(
             try {
                 pruneOldRows()
             } catch (t: Throwable) {
-                Log.e(TAG, "DB prune failed", t)
+                Log.e(TAG, "DB prune check failed", t)
             }
         }, PRUNE_INTERVAL_MIN, PRUNE_INTERVAL_MIN, TimeUnit.MINUTES)
     }
@@ -276,6 +316,178 @@ class FeatureRecorder(
 
     fun getSnapshotsDir(): File = resolveWritableSubDir("snapshots")
 
+    // -------------------------------------------------------------------------
+    // VAL OS v5.0 Archive Locks, Context Caches & Adapters
+    // -------------------------------------------------------------------------
+
+    fun setEdge80Achieved(achieved: Boolean) {
+        edge80Achieved = achieved
+        if (!achieved && autoDeleteEnabled) {
+            autoDeleteEnabled = false
+            lastPruneStatus = "LOCKED_EDGE80_REVOKED"
+        }
+    }
+
+    /**
+     * Strictly blocks enabling auto-delete before audited ~80% edge is achieved.
+     */
+    fun setAutoDeleteEnabled(enabled: Boolean): Boolean {
+        if (enabled && !edge80Achieved) {
+            autoDeleteEnabled = false
+            lastPruneStatus = "BLOCKED_BEFORE_EDGE80"
+            return false
+        }
+        autoDeleteEnabled = enabled
+        lastPruneStatus = if (enabled) "ENABLED_POST_EDGE80" else "ZERO_AUTO_DELETE_LOCK"
+        return true
+    }
+
+    fun isAutoDeleteEnabled(): Boolean = autoDeleteEnabled
+
+    fun updateMausamV5(mausam: String) {
+        if (mausam.isNotBlank()) {
+            activeMausam = mausam.uppercase()
+        }
+    }
+
+    fun updateVisualStateV5(vis: ControlEngineV5.VisualSnapshot) {
+        if (!vis.available) return
+        latestVisualSpeedPx = safeNum(vis.visualSpikeSpeedPxPerSec)
+        latestVisualRetrace = safeNum(vis.visualRetractionRatio)
+        latestTapeScrollNorm = safeNum(vis.tapeScrollSpeedNorm)
+        latestVisualUpdatedWallMs = vis.updatedAtMs
+    }
+
+    fun getPredikMetaV5(nowWallMs: Long = System.currentTimeMillis()): VisualSpikeArchive.PredikMeta {
+        val obs = predikObs
+        val fresh = obs.isFresh()
+        val liveRem = if (fresh && obs.phase == "PREDICT" && obs.lockEpochMs > 0L) {
+            (obs.lockEpochMs - nowWallMs).coerceAtLeast(-5_000L)
+        } else {
+            obs.remainingMs
+        }
+        return VisualSpikeArchive.PredikMeta(
+            roundId = obs.roundId.ifBlank { "NO_ROUND" },
+            tabSeconds = obs.tabSeconds,
+            phase = obs.phase,
+            remainingToLockMs = if (fresh) liveRem else -1L,
+            lockEpochMs = if (fresh) obs.lockEpochMs else 0L,
+            settlePrice = if (fresh && obs.targetPrice > 0.0) obs.targetPrice else Double.NaN,
+            livePrice = if (fresh && obs.price > 0.0) obs.price else Double.NaN,
+            poolInr = if (fresh) (obs.poolUp + obs.poolDown) else 0.0,
+            upMultiplier = if (fresh) obs.multUp else 0.0,
+            downMultiplier = if (fresh) obs.multDown else 0.0,
+            recentDots = obs.recentOutcomes,
+            mausam = activeMausam,
+            synced = fresh && obs.synced,
+            updatedAtMs = obs.updatedWallMs
+        )
+    }
+
+    fun getPredikRoundSnapshotV5(nowWallMs: Long = System.currentTimeMillis()): ControlEngineV5.PredikRoundSnapshot {
+        val obs = predikObs
+        val fresh = obs.isFresh()
+        val liveRem = if (fresh && obs.phase == "PREDICT" && obs.lockEpochMs > 0L) {
+            (obs.lockEpochMs - nowWallMs).coerceAtLeast(-5_000L)
+        } else {
+            obs.remainingMs
+        }
+        return ControlEngineV5.PredikRoundSnapshot(
+            roundId = obs.roundId.ifBlank { "NO_ROUND" },
+            tabSeconds = obs.tabSeconds,
+            phase = obs.phase,
+            remainingToLockMs = if (fresh) liveRem else -1L,
+            lockEpochMs = if (fresh) obs.lockEpochMs else 0L,
+            settlePrice = if (fresh) obs.targetPrice else 0.0,
+            livePrice = if (fresh) obs.price else 0.0,
+            poolInr = if (fresh) (obs.poolUp + obs.poolDown) else 0.0,
+            upMultiplier = if (fresh) obs.multUp else 0.0,
+            downMultiplier = if (fresh) obs.multDown else 0.0,
+            synced = fresh && obs.synced,
+            updatedAtMs = obs.updatedWallMs
+        )
+    }
+
+    fun logChallengerRoundV5(
+        roundId: String,
+        lockEpochMs: Long,
+        relToLockMs: Long,
+        mausam: String,
+        labSide: String,
+        mainSide: String,
+        actualSide: String,
+        relationToMain: String,
+        zoneId: String,
+        zoneStage: String,
+        confidencePct: Double,
+        similarityPct: Double,
+        similarCount: Int,
+        blockedLeaks: Int,
+        isVerified90: Boolean,
+        snapshotPath: String = "",
+        reason: String = "",
+        tsMs: Long = System.currentTimeMillis()
+    ) {
+        if (roundId.isBlank()) return
+        val exec = executor ?: return
+        challengerLoggedSession.incrementAndGet()
+        exec.execute {
+            synchronized(dbLock) {
+                val database = db ?: return@execute
+                try {
+                    val cv = ContentValues().apply {
+                        put("round_id", roundId)
+                        put("ts_ms", tsMs)
+                        put("lock_epoch_ms", lockEpochMs)
+                        put("rel_to_lock_ms", relToLockMs)
+                        put("mausam", mausam.ifBlank { activeMausam }.uppercase())
+                        put("lab_side", labSide.uppercase())
+                        put("main_side", mainSide.uppercase())
+                        put("actual_side", actualSide.uppercase())
+                        put("relation_to_main", relationToMain.uppercase())
+                        put("zone_id", zoneId)
+                        put("zone_stage", zoneStage)
+                        put("confidence_pct", safeNum(confidencePct))
+                        put("similarity_pct", safeNum(similarityPct))
+                        put("similar_count", similarCount)
+                        put("blocked_leaks", blockedLeaks)
+                        put("is_verified_90", if (isVerified90) 1 else 0)
+                        put("snapshot_path", snapshotPath)
+                        put("reason", reason.take(240))
+                    }
+                    database.insert("challenger_shadow", null, cv)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "challenger_shadow insert failed", t)
+                }
+            }
+        }
+    }
+
+    fun getStorageHealthJson(): JSONObject {
+        val dir = getSnapshotsDir()
+        val freeBytes = try {
+            StatFs(dir.absolutePath).availableBytes
+        } catch (_: Throwable) {
+            -1L
+        }
+        val lowWarn = freeBytes in 0L until LOW_FREE_SPACE_WARN_BYTES
+        return JSONObject().apply {
+            put("dbPath", getDbFilePath())
+            put("snapshotsDir", dir.absolutePath)
+            put("dbSizeMb", round2(getDatabaseSizeMb()))
+            put("freeBytes", freeBytes)
+            put("freeGb", if (freeBytes >= 0L) round2(freeBytes / (1024.0 * 1024.0 * 1024.0)) else -1.0)
+            put("lowSpaceWarning", lowWarn)
+            put("autoDeleteEnabled", autoDeleteEnabled)
+            put("edge80Achieved", edge80Achieved)
+            put("pruneStatus", lastPruneStatus)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Observation & Snapshot Recording
+    // -------------------------------------------------------------------------
+
     fun updatePredikObservation(
         price: Double,
         phase: String,
@@ -286,7 +498,10 @@ class FeatureRecorder(
         multUp: Double = 0.0,
         multDown: Double = 0.0,
         recentOutcomes: String = "",
-        targetPrice: Double = 0.0
+        targetPrice: Double = 0.0,
+        tabSeconds: Int = 10,
+        synced: Boolean = true,
+        lockEpochMs: Long = 0L
     ) {
         val cleanPx = if (price.isFinite() && price > 0.0) price else 0.0
         val cleanUp = if (poolUp.isFinite() && poolUp >= 0.0) poolUp else 0.0
@@ -294,19 +509,31 @@ class FeatureRecorder(
         val cleanMUp = if (multUp.isFinite() && multUp > 1.0) multUp else 0.0
         val cleanMDn = if (multDown.isFinite() && multDown > 1.0) multDown else 0.0
         val cleanTarget = if (targetPrice.isFinite() && targetPrice > 0.0) targetPrice else 0.0
+        val normPhase = phase.ifBlank { "UNKNOWN" }.uppercase()
+        val nowWall = System.currentTimeMillis()
+        val cleanLockEpoch = when {
+            lockEpochMs > 0L -> lockEpochMs
+            remainingMs >= 0L && normPhase == "PREDICT" -> nowWall + remainingMs
+            else -> 0L
+        }
+        val effectiveSynced = synced && cleanPx > 0.0 && normPhase != "UNKNOWN"
+
         predikObs = PredikObs(
             price = cleanPx,
-            phase = phase.ifBlank { "UNKNOWN" }.uppercase(),
+            phase = normPhase,
             remainingMs = remainingMs,
             poolUp = cleanUp,
             poolDown = cleanDn,
             roundId = roundId,
-            updatedWallMs = System.currentTimeMillis(),
+            updatedWallMs = nowWall,
             updatedElapsedMs = SystemClock.elapsedRealtime(),
             multUp = cleanMUp,
             multDown = cleanMDn,
             recentOutcomes = recentOutcomes.take(64),
-            targetPrice = cleanTarget
+            targetPrice = cleanTarget,
+            tabSeconds = tabSeconds,
+            synced = effectiveSynced,
+            lockEpochMs = cleanLockEpoch
         )
     }
 
@@ -327,9 +554,21 @@ class FeatureRecorder(
         val predikMUp = if (obsFresh) obs.multUp else 0.0
         val predikMDn = if (obsFresh) obs.multDown else 0.0
         val predikTarget = if (obsFresh) obs.targetPrice else 0.0
+        val predikTab = if (obsFresh) obs.tabSeconds else 0
+        val relToLock = when {
+            obsFresh && obs.lockEpochMs > 0L -> snap.tsMs - obs.lockEpochMs
+            obsFresh && obs.remainingMs >= 0L -> -obs.remainingMs
+            else -> 0L
+        }
         val predikGap = if (obsFresh && snap.settlePrice > 0.0) {
             safeNum(obs.price - snap.settlePrice)
         } else 0.0
+
+        val visFresh = (snap.tsMs - latestVisualUpdatedWallMs) <= 2_000L
+        val visSpeed = if (visFresh) latestVisualSpeedPx else 0.0
+        val visRetrace = if (visFresh) latestVisualRetrace else 0.0
+        val tapeScroll = if (visFresh) latestTapeScrollNorm else 0.0
+        val mausamNow = activeMausam
 
         lastExtraConn = snap.extraVenuesConnected
 
@@ -387,6 +626,10 @@ class FeatureRecorder(
                 tags.add("PREDIK_LEAD_LAG")
                 score += 1.5
             }
+            if (snap.feedJumpDetected) {
+                tags.add("BAD_JUMP")
+                score += 2.0
+            }
         }
 
         val tagStr = if (tags.isEmpty()) "NONE" else tags.joinToString(",")
@@ -396,7 +639,7 @@ class FeatureRecorder(
             "px=${round2(snap.settlePrice)} dCvd3=${snap.cvdDelta3s.toLong()} " +
                 "bb1.5=${snap.buyBurst1500.toLong()} sb1.5=${snap.sellBurst1500.toLong()} " +
                 "liq5=${liqTotal.toLong()} pull2=${pullTotal.toLong()} " +
-                "ofiZ=${round2(snap.ofiZScore)} gap=${round2(predikGap)}"
+                "ofiZ=${round2(snap.ofiZScore)} gap=${round2(predikGap)} m=$mausamNow"
         }
 
         val shouldInsertAnomaly = tags.isNotEmpty() &&
@@ -429,6 +672,12 @@ class FeatureRecorder(
                 put("pGap", ev.predikGap)
                 put("pPhase", ev.predikPhase)
                 put("pRem", ev.predikRemMs)
+                put("relMs", relToLock)
+                put("pTab", predikTab)
+                put("mausam", mausamNow)
+                put("visSpd", round2(visSpeed))
+                put("visRet", round4(visRetrace))
+                put("tapeSpd", round2(tapeScroll))
                 if (predikMUp > 1.0) put("mUp", round2(predikMUp))
                 if (predikMDn > 1.0) put("mDn", round2(predikMDn))
                 if (predikTarget > 0.0) put("pTgt", round2(predikTarget))
@@ -447,7 +696,21 @@ class FeatureRecorder(
                 droppedSnapshots.incrementAndGet()
             }
             snapshotQueue.addLast(
-                QueuedSnapshot(snap, ev, rawJson, shouldInsertAnomaly, predikMUp, predikMDn, predikTarget)
+                QueuedSnapshot(
+                    snap = snap,
+                    event = ev,
+                    rawJson = rawJson,
+                    triggerAnomaly = shouldInsertAnomaly,
+                    multUp = predikMUp,
+                    multDown = predikMDn,
+                    targetPrice = predikTarget,
+                    mausam = mausamNow,
+                    relToLockMs = relToLock,
+                    tabSeconds = predikTab,
+                    visSpeedPx = visSpeed,
+                    visRetrace = visRetrace,
+                    tapeScrollNorm = tapeScroll
+                )
             )
         }
 
@@ -463,7 +726,8 @@ class FeatureRecorder(
 
     /**
      * Saves a forensic screenshot (optional PNG/JPEG Base64) + JSON state sidecar
-     * to Documents/VAL_OS/snapshots/ and indexes it in the SQLite `forensics` table.
+     * to Documents/VAL_OS/snapshots/ and indexes it in SQLite `forensics`.
+     * NEVER auto-deletes while autoDeleteEnabled == false.
      */
     fun saveForensicSnapshot(
         roundId: String,
@@ -473,7 +737,16 @@ class FeatureRecorder(
         summary: String = "",
         actualDir: String = "",
         signalDir: String = "",
-        isWin: Int = -1
+        isWin: Int = -1,
+        mausam: String = activeMausam,
+        relToLockMs: Long = 0L,
+        lockEpochMs: Long = 0L,
+        synced: Boolean = true,
+        tabSeconds: Int = 10,
+        visSpeedPx: Double = latestVisualSpeedPx,
+        tapeScrollNorm: Double = latestTapeScrollNorm,
+        challengerSide: String = "NONE",
+        challengerZoneId: String = ""
     ): JSONObject {
         val nowWall = System.currentTimeMillis()
         val dir = getSnapshotsDir()
@@ -515,6 +788,16 @@ class FeatureRecorder(
                 put("isWin", isWin)
                 put("imgPath", imgPath)
                 put("mimeType", mimeType)
+                put("mausam", mausam.ifBlank { activeMausam }.uppercase())
+                put("relToLockMs", relToLockMs)
+                put("lockEpochMs", lockEpochMs)
+                put("synced", synced)
+                put("tabSeconds", tabSeconds)
+                put("visSpeedPx", round2(visSpeedPx))
+                put("tapeScrollNorm", round2(tapeScrollNorm))
+                put("challengerSide", challengerSide)
+                put("challengerZoneId", challengerZoneId)
+                put("autoDeleteDisabled", !autoDeleteEnabled)
                 val stateObj = runCatching { JSONObject(stateJson) }.getOrNull()
                 if (stateObj != null) put("state", stateObj) else put("stateRaw", stateJson.take(4000))
             }
@@ -540,6 +823,15 @@ class FeatureRecorder(
                         put("actual_dir", actualDir)
                         put("signal_dir", signalDir)
                         put("is_win", isWin)
+                        put("mausam", mausam.ifBlank { activeMausam }.uppercase())
+                        put("rel_to_lock_ms", relToLockMs)
+                        put("lock_epoch_ms", lockEpochMs)
+                        put("synced", if (synced) 1 else 0)
+                        put("tab_seconds", tabSeconds)
+                        put("vis_speed_px", safeNum(visSpeedPx))
+                        put("tape_scroll_norm", safeNum(tapeScrollNorm))
+                        put("challenger_side", challengerSide)
+                        put("challenger_zone_id", challengerZoneId)
                     }
                     database.insert("forensics", null, cv)
                     if (imgPath.isNotEmpty() && roundId.isNotBlank()) {
@@ -552,6 +844,7 @@ class FeatureRecorder(
             }
         }
 
+        // Strict zero auto-delete lock check
         pruneForensicFilesLocked(dir)
 
         return JSONObject().apply {
@@ -561,6 +854,9 @@ class FeatureRecorder(
             put("imgPath", imgPath)
             put("mimeType", mimeType)
             put("jsonPath", jsonPath)
+            put("mausam", mausam.ifBlank { activeMausam }.uppercase())
+            put("relToLockMs", relToLockMs)
+            put("autoDeleteEnabled", autoDeleteEnabled)
             put("ts", nowWall)
         }
     }
@@ -582,13 +878,16 @@ class FeatureRecorder(
 
     fun getRecentForensicsJson(limit: Int = 30): JSONArray {
         val out = JSONArray()
-        val safeLim = limit.coerceIn(1, 200)
+        val safeLim = limit.coerceIn(1, 500)
         synchronized(dbLock) {
             val database = db ?: return out
             try {
                 database.rawQuery(
                     "SELECT id, round_id, ts_ms, event_type, img_path, mime_type, json_path, " +
-                        "summary, actual_dir, signal_dir, is_win FROM forensics ORDER BY ts_ms DESC LIMIT ?",
+                        "summary, actual_dir, signal_dir, is_win, mausam, rel_to_lock_ms, " +
+                        "lock_epoch_ms, synced, tab_seconds, vis_speed_px, tape_scroll_norm, " +
+                        "challenger_side, challenger_zone_id " +
+                        "FROM forensics ORDER BY ts_ms DESC LIMIT ?",
                     arrayOf(safeLim.toString())
                 ).use { c ->
                     while (c.moveToNext()) {
@@ -604,6 +903,15 @@ class FeatureRecorder(
                             put("actualDir", c.getString(8) ?: "")
                             put("signalDir", c.getString(9) ?: "")
                             put("isWin", c.getInt(10))
+                            put("mausam", c.getString(11) ?: "CLEAR")
+                            put("relToLockMs", c.getLong(12))
+                            put("lockEpochMs", c.getLong(13))
+                            put("synced", c.getInt(14) == 1)
+                            put("tabSeconds", c.getInt(15))
+                            put("visSpeedPx", round2(c.getDouble(16)))
+                            put("tapeScrollNorm", round2(c.getDouble(17)))
+                            put("challengerSide", c.getString(18) ?: "NONE")
+                            put("challengerZoneId", c.getString(19) ?: "")
                         })
                     }
                 }
@@ -620,8 +928,10 @@ class FeatureRecorder(
             try {
                 database.rawQuery(
                     "SELECT id, round_id, ts_ms, event_type, img_path, mime_type, json_path, " +
-                        "summary, actual_dir, signal_dir, is_win FROM forensics " +
-                        "WHERE event_type = 'LOSS' OR is_win = 0 ORDER BY ts_ms DESC LIMIT 1",
+                        "summary, actual_dir, signal_dir, is_win, mausam, rel_to_lock_ms, " +
+                        "lock_epoch_ms, synced, tab_seconds, vis_speed_px, tape_scroll_norm, " +
+                        "challenger_side, challenger_zone_id " +
+                        "FROM forensics WHERE event_type = 'LOSS' OR is_win = 0 ORDER BY ts_ms DESC LIMIT 1",
                     null
                 ).use { c ->
                     if (!c.moveToFirst()) return null
@@ -640,6 +950,15 @@ class FeatureRecorder(
                         put("actualDir", c.getString(8) ?: "")
                         put("signalDir", c.getString(9) ?: "")
                         put("isWin", c.getInt(10))
+                        put("mausam", c.getString(11) ?: "CLEAR")
+                        put("relToLockMs", c.getLong(12))
+                        put("lockEpochMs", c.getLong(13))
+                        put("synced", c.getInt(14) == 1)
+                        put("tabSeconds", c.getInt(15))
+                        put("visSpeedPx", round2(c.getDouble(16)))
+                        put("tapeScrollNorm", round2(c.getDouble(17)))
+                        put("challengerSide", c.getString(18) ?: "NONE")
+                        put("challengerZoneId", c.getString(19) ?: "")
                         if (includeImageBase64 && imgPath.isNotEmpty()) {
                             val f = File(imgPath)
                             if (f.exists() && f.isFile && f.length() <= 3_500_000L) {
@@ -680,20 +999,37 @@ class FeatureRecorder(
     }
 
     fun getRecentRoundsJson(limit: Int = 50): JSONArray {
+        return queryRoundsInternal(mausamFilter = null, limit = limit)
+    }
+
+    fun getRoundsByMausamJson(mausam: String, limit: Int = 200): JSONArray {
+        return queryRoundsInternal(mausamFilter = mausam.uppercase(), limit = limit)
+    }
+
+    private fun queryRoundsInternal(mausamFilter: String?, limit: Int): JSONArray {
         val out = JSONArray()
-        val safeLim = limit.coerceIn(1, 500)
+        val safeLim = limit.coerceIn(1, 1000)
         synchronized(dbLock) {
             val database = db ?: return out
             try {
-                database.rawQuery(
+                val sql = StringBuilder(
                     "SELECT round_id, start_ts, lock_ts, settle_ts, source, is_weekend, ist_hour, " +
                         "lock_px, predik_lock_px, settle_px, predik_settle_px, actual_dir, feed_valid, " +
                         "signal_dir, signal_score, signal_reason, formula_id, is_win, pool_up, pool_down, " +
                         "payout_mult, features_json, mult_up, mult_down, ev_up, ev_down, " +
-                        "breakdown_json, snapshot_path, recent_outcomes " +
-                        "FROM rounds ORDER BY lock_ts DESC LIMIT ?",
+                        "breakdown_json, snapshot_path, recent_outcomes, " +
+                        "mausam, rel_to_lock_ms, synced, tab_seconds, vis_speed_px, vis_retrace, " +
+                        "tape_scroll_norm, challenger_side, challenger_zone_id, challenger_relation " +
+                        "FROM rounds "
+                )
+                val args = if (!mausamFilter.isNullOrBlank()) {
+                    sql.append("WHERE mausam = ? ORDER BY lock_ts DESC LIMIT ?")
+                    arrayOf(mausamFilter, safeLim.toString())
+                } else {
+                    sql.append("ORDER BY lock_ts DESC LIMIT ?")
                     arrayOf(safeLim.toString())
-                ).use { c ->
+                }
+                database.rawQuery(sql.toString(), args).use { c ->
                     while (c.moveToNext()) {
                         out.put(JSONObject().apply {
                             put("roundId", c.getString(0) ?: "")
@@ -725,11 +1061,66 @@ class FeatureRecorder(
                             put("breakdownJson", c.getString(26) ?: "{}")
                             put("snapshotPath", c.getString(27) ?: "")
                             put("recentOutcomes", c.getString(28) ?: "")
+                            put("mausam", c.getString(29) ?: "CLEAR")
+                            put("relToLockMs", c.getLong(30))
+                            put("synced", c.getInt(31) == 1)
+                            put("tabSeconds", c.getInt(32))
+                            put("visSpeedPx", round2(c.getDouble(33)))
+                            put("visRetrace", round4(c.getDouble(34)))
+                            put("tapeScrollNorm", round2(c.getDouble(35)))
+                            put("challengerSide", c.getString(36) ?: "NONE")
+                            put("challengerZoneId", c.getString(37) ?: "")
+                            put("challengerRelation", c.getString(38) ?: "")
                         })
                     }
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "getRecentRoundsJson failed", t)
+                Log.w(TAG, "queryRoundsInternal failed", t)
+            }
+        }
+        return out
+    }
+
+    fun getChallengerHistoryJson(limit: Int = 200): JSONArray {
+        val out = JSONArray()
+        val safeLim = limit.coerceIn(1, 1000)
+        synchronized(dbLock) {
+            val database = db ?: return out
+            try {
+                database.rawQuery(
+                    "SELECT id, round_id, ts_ms, lock_epoch_ms, rel_to_lock_ms, mausam, " +
+                        "lab_side, main_side, actual_side, relation_to_main, zone_id, zone_stage, " +
+                        "confidence_pct, similarity_pct, similar_count, blocked_leaks, " +
+                        "is_verified_90, snapshot_path, reason " +
+                        "FROM challenger_shadow ORDER BY ts_ms DESC LIMIT ?",
+                    arrayOf(safeLim.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out.put(JSONObject().apply {
+                            put("id", c.getLong(0))
+                            put("roundId", c.getString(1) ?: "")
+                            put("tsMs", c.getLong(2))
+                            put("lockEpochMs", c.getLong(3))
+                            put("relToLockMs", c.getLong(4))
+                            put("mausam", c.getString(5) ?: "CLEAR")
+                            put("labSide", c.getString(6) ?: "NONE")
+                            put("mainSide", c.getString(7) ?: "NONE")
+                            put("actualSide", c.getString(8) ?: "NONE")
+                            put("relationToMain", c.getString(9) ?: "")
+                            put("zoneId", c.getString(10) ?: "")
+                            put("zoneStage", c.getString(11) ?: "")
+                            put("confidencePct", round2(c.getDouble(12)))
+                            put("similarityPct", round2(c.getDouble(13)))
+                            put("similarCount", c.getInt(14))
+                            put("blockedLeaks", c.getInt(15))
+                            put("isVerified90", c.getInt(16) == 1)
+                            put("snapshotPath", c.getString(17) ?: "")
+                            put("reason", c.getString(18) ?: "")
+                        })
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "getChallengerHistoryJson failed", t)
             }
         }
         return out
@@ -803,12 +1194,14 @@ class FeatureRecorder(
         val anomTotal: Long
         val roundTotal: Long
         val forensicTotal: Long
+        val challengerTotal: Long
         synchronized(dbLock) {
             val database = db
             snapTotal = if (database != null) countTable(database, "snapshots") else 0L
             anomTotal = if (database != null) countTable(database, "anomalies") else 0L
             roundTotal = if (database != null) countTable(database, "rounds") else 0L
             forensicTotal = if (database != null) countTable(database, "forensics") else 0L
+            challengerTotal = if (database != null) countTable(database, "challenger_shadow") else 0L
         }
         val bCount: Long
         val bMean: Double
@@ -823,19 +1216,28 @@ class FeatureRecorder(
             pMean = round2(pullStats.mean)
         }
         val obs = predikObs
+        val storage = getStorageHealthJson()
         return JSONObject().apply {
             put("dbPath", getDbFilePath())
             put("snapshotsDir", getSnapshotsDir().absolutePath)
-            put("dbSizeMb", round2(getDatabaseSizeMb()))
+            put("dbSizeMb", storage.optDouble("dbSizeMb", 0.0))
+            put("freeGb", storage.optDouble("freeGb", -1.0))
+            put("lowSpaceWarning", storage.optBoolean("lowSpaceWarning", false))
+            put("autoDeleteEnabled", autoDeleteEnabled)
+            put("edge80Achieved", edge80Achieved)
+            put("pruneStatus", lastPruneStatus)
+            put("activeMausam", activeMausam)
             put("snapshotsDb", snapTotal)
             put("anomaliesDb", anomTotal)
             put("roundsDb", roundTotal)
             put("forensicsDb", forensicTotal)
+            put("challengerShadowDb", challengerTotal)
             put("extraConn", lastExtraConn)
             put("writtenSession", writtenSnapshots.get())
             put("droppedSession", droppedSnapshots.get())
             put("anomaliesSession", anomalyCountSession.get())
             put("roundsSession", roundsLoggedSession.get())
+            put("challengerSession", challengerLoggedSession.get())
             put("lastAnomalyTag", lastAnomalyTag)
             put("lastAnomalyScore", lastAnomalyScore)
             put("lastAnomalySummary", lastAnomalySummary)
@@ -845,6 +1247,8 @@ class FeatureRecorder(
             put("liqMean", lMean)
             put("pullMean", pMean)
             put("predikFresh", obs.isFresh())
+            put("predikSynced", obs.isFresh() && obs.synced)
+            put("predikTabSeconds", obs.tabSeconds)
             put("predikPx", round2(obs.price))
             put("predikTargetPx", round2(obs.targetPrice))
             put("predikPhase", obs.phase)
@@ -856,6 +1260,10 @@ class FeatureRecorder(
             put("predikRecent", obs.recentOutcomes)
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Database Schema & Safe Migrations
+    // -------------------------------------------------------------------------
 
     private fun openDatabase() {
         val target = resolveWritableDbFile()
@@ -928,7 +1336,20 @@ class FeatureRecorder(
                     mult_up REAL DEFAULT 0,
                     mult_down REAL DEFAULT 0,
                     target_px REAL DEFAULT 0,
-                    extra_conn INTEGER DEFAULT 0
+                    extra_conn INTEGER DEFAULT 0,
+                    mausam TEXT DEFAULT 'CLEAR',
+                    rel_to_lock_ms INTEGER DEFAULT 0,
+                    tab_seconds INTEGER DEFAULT 10,
+                    vis_speed_px REAL DEFAULT 0,
+                    vis_retrace REAL DEFAULT 0,
+                    tape_scroll_norm REAL DEFAULT 0,
+                    bn_px REAL DEFAULT 0,
+                    mv_1m REAL DEFAULT 0,
+                    flips_5m INTEGER DEFAULT 0,
+                    rng_15m REAL DEFAULT 0,
+                    mv_24h REAL DEFAULT 0,
+                    ord_rate REAL DEFAULT 1,
+                    jump_flag INTEGER DEFAULT 0
                 )
                 """.trimIndent()
             )
@@ -981,7 +1402,17 @@ class FeatureRecorder(
                     ev_down REAL DEFAULT 0,
                     breakdown_json TEXT DEFAULT '{}',
                     snapshot_path TEXT DEFAULT '',
-                    recent_outcomes TEXT DEFAULT ''
+                    recent_outcomes TEXT DEFAULT '',
+                    mausam TEXT DEFAULT 'CLEAR',
+                    rel_to_lock_ms INTEGER DEFAULT -2000,
+                    synced INTEGER DEFAULT 1,
+                    tab_seconds INTEGER DEFAULT 10,
+                    vis_speed_px REAL DEFAULT 0,
+                    vis_retrace REAL DEFAULT 0,
+                    tape_scroll_norm REAL DEFAULT 0,
+                    challenger_side TEXT DEFAULT 'NONE',
+                    challenger_zone_id TEXT DEFAULT '',
+                    challenger_relation TEXT DEFAULT ''
                 )
                 """.trimIndent()
             )
@@ -998,7 +1429,41 @@ class FeatureRecorder(
                     summary TEXT,
                     actual_dir TEXT,
                     signal_dir TEXT,
-                    is_win INTEGER
+                    is_win INTEGER,
+                    mausam TEXT DEFAULT 'CLEAR',
+                    rel_to_lock_ms INTEGER DEFAULT 0,
+                    lock_epoch_ms INTEGER DEFAULT 0,
+                    synced INTEGER DEFAULT 1,
+                    tab_seconds INTEGER DEFAULT 10,
+                    vis_speed_px REAL DEFAULT 0,
+                    tape_scroll_norm REAL DEFAULT 0,
+                    challenger_side TEXT DEFAULT 'NONE',
+                    challenger_zone_id TEXT DEFAULT ''
+                )
+                """.trimIndent()
+            )
+            database.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS challenger_shadow (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    round_id TEXT,
+                    ts_ms INTEGER,
+                    lock_epoch_ms INTEGER,
+                    rel_to_lock_ms INTEGER,
+                    mausam TEXT,
+                    lab_side TEXT,
+                    main_side TEXT,
+                    actual_side TEXT,
+                    relation_to_main TEXT,
+                    zone_id TEXT,
+                    zone_stage TEXT,
+                    confidence_pct REAL,
+                    similarity_pct REAL,
+                    similar_count INTEGER,
+                    blocked_leaks INTEGER,
+                    is_verified_90 INTEGER DEFAULT 0,
+                    snapshot_path TEXT DEFAULT '',
+                    reason TEXT DEFAULT ''
                 )
                 """.trimIndent()
             )
@@ -1011,7 +1476,7 @@ class FeatureRecorder(
                 """.trimIndent()
             )
 
-            // Safe upgrade migrations for existing predik_lab.db
+            // Safe upgrade migrations for existing predik_lab.db (zero data loss)
             ensureColumns(
                 database,
                 "snapshots",
@@ -1023,7 +1488,20 @@ class FeatureRecorder(
                     "mult_up" to "REAL DEFAULT 0",
                     "mult_down" to "REAL DEFAULT 0",
                     "target_px" to "REAL DEFAULT 0",
-                    "extra_conn" to "INTEGER DEFAULT 0"
+                    "extra_conn" to "INTEGER DEFAULT 0",
+                    "mausam" to "TEXT DEFAULT 'CLEAR'",
+                    "rel_to_lock_ms" to "INTEGER DEFAULT 0",
+                    "tab_seconds" to "INTEGER DEFAULT 10",
+                    "vis_speed_px" to "REAL DEFAULT 0",
+                    "vis_retrace" to "REAL DEFAULT 0",
+                    "tape_scroll_norm" to "REAL DEFAULT 0",
+                    "bn_px" to "REAL DEFAULT 0",
+                    "mv_1m" to "REAL DEFAULT 0",
+                    "flips_5m" to "INTEGER DEFAULT 0",
+                    "rng_15m" to "REAL DEFAULT 0",
+                    "mv_24h" to "REAL DEFAULT 0",
+                    "ord_rate" to "REAL DEFAULT 1",
+                    "jump_flag" to "INTEGER DEFAULT 0"
                 )
             )
             ensureColumns(
@@ -1036,7 +1514,32 @@ class FeatureRecorder(
                     "ev_down" to "REAL DEFAULT 0",
                     "breakdown_json" to "TEXT DEFAULT '{}'",
                     "snapshot_path" to "TEXT DEFAULT ''",
-                    "recent_outcomes" to "TEXT DEFAULT ''"
+                    "recent_outcomes" to "TEXT DEFAULT ''",
+                    "mausam" to "TEXT DEFAULT 'CLEAR'",
+                    "rel_to_lock_ms" to "INTEGER DEFAULT -2000",
+                    "synced" to "INTEGER DEFAULT 1",
+                    "tab_seconds" to "INTEGER DEFAULT 10",
+                    "vis_speed_px" to "REAL DEFAULT 0",
+                    "vis_retrace" to "REAL DEFAULT 0",
+                    "tape_scroll_norm" to "REAL DEFAULT 0",
+                    "challenger_side" to "TEXT DEFAULT 'NONE'",
+                    "challenger_zone_id" to "TEXT DEFAULT ''",
+                    "challenger_relation" to "TEXT DEFAULT ''"
+                )
+            )
+            ensureColumns(
+                database,
+                "forensics",
+                listOf(
+                    "mausam" to "TEXT DEFAULT 'CLEAR'",
+                    "rel_to_lock_ms" to "INTEGER DEFAULT 0",
+                    "lock_epoch_ms" to "INTEGER DEFAULT 0",
+                    "synced" to "INTEGER DEFAULT 1",
+                    "tab_seconds" to "INTEGER DEFAULT 10",
+                    "vis_speed_px" to "REAL DEFAULT 0",
+                    "tape_scroll_norm" to "REAL DEFAULT 0",
+                    "challenger_side" to "TEXT DEFAULT 'NONE'",
+                    "challenger_zone_id" to "TEXT DEFAULT ''"
                 )
             )
 
@@ -1044,11 +1547,14 @@ class FeatureRecorder(
             database.execSQL("CREATE INDEX IF NOT EXISTS idx_anom_ts ON anomalies(ts_ms)")
             database.execSQL("CREATE INDEX IF NOT EXISTS idx_anom_res ON anomalies(resolved, ts_ms)")
             database.execSQL("CREATE INDEX IF NOT EXISTS idx_round_ts ON rounds(lock_ts)")
+            database.execSQL("CREATE INDEX IF NOT EXISTS idx_round_mausam ON rounds(mausam, lock_ts)")
             database.execSQL("CREATE INDEX IF NOT EXISTS idx_forensic_ts ON forensics(ts_ms)")
+            database.execSQL("CREATE INDEX IF NOT EXISTS idx_challenger_ts ON challenger_shadow(ts_ms)")
+            database.execSQL("CREATE INDEX IF NOT EXISTS idx_challenger_round ON challenger_shadow(round_id)")
 
             db = database
             dbFile = target
-            Log.i(TAG, "Opened WAL database at ${target.absolutePath}")
+            Log.i(TAG, "Opened WAL database (v5.0 zero-auto-delete) at ${target.absolutePath}")
         }
     }
 
@@ -1104,6 +1610,11 @@ class FeatureRecorder(
     }
 
     private fun pruneForensicFilesLocked(dir: File) {
+        // Strict v5.0 Zero Auto-Delete lock until audited ~80% edge
+        if (!autoDeleteEnabled) {
+            lastPruneStatus = "ZERO_AUTO_DELETE_LOCK"
+            return
+        }
         try {
             val jsons = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }
                 ?.sortedByDescending { it.lastModified() } ?: return
@@ -1228,6 +1739,19 @@ class FeatureRecorder(
                         put("mult_down", safeNum(q.multDown))
                         put("target_px", safeNum(q.targetPrice))
                         put("extra_conn", s.extraVenuesConnected)
+                        put("mausam", q.mausam)
+                        put("rel_to_lock_ms", q.relToLockMs)
+                        put("tab_seconds", q.tabSeconds)
+                        put("vis_speed_px", safeNum(q.visSpeedPx))
+                        put("vis_retrace", safeNum(q.visRetrace))
+                        put("tape_scroll_norm", safeNum(q.tapeScrollNorm))
+                        put("bn_px", safeNum(s.binancePrice))
+                        put("mv_1m", safeNum(s.oneMinMoveUsd))
+                        put("flips_5m", s.fiveMinFlips)
+                        put("rng_15m", safeNum(s.fifteenMinRangeUsd))
+                        put("mv_24h", safeNum(s.twentyFourHourMoveUsd))
+                        put("ord_rate", safeNum(s.orderRateRatio))
+                        put("jump_flag", if (s.feedJumpDetected) 1 else 0)
                     }
                     database.insertWithOnConflict("snapshots", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
 
@@ -1300,6 +1824,16 @@ class FeatureRecorder(
                         put("breakdown_json", r.breakdownJson)
                         put("snapshot_path", r.snapshotPath)
                         put("recent_outcomes", r.recentOutcomes)
+                        put("mausam", r.mausam.ifBlank { activeMausam }.uppercase())
+                        put("rel_to_lock_ms", r.relToLockMs)
+                        put("synced", if (r.synced) 1 else 0)
+                        put("tab_seconds", r.tabSeconds)
+                        put("vis_speed_px", safeNum(r.visualSpeedPx))
+                        put("vis_retrace", safeNum(r.visualRetrace))
+                        put("tape_scroll_norm", safeNum(r.tapeScrollNorm))
+                        put("challenger_side", r.challengerSide)
+                        put("challenger_zone_id", r.challengerZoneId)
+                        put("challenger_relation", r.challengerRelation)
                     }
                     database.insertWithOnConflict("rounds", null, rv, SQLiteDatabase.CONFLICT_REPLACE)
                 }
@@ -1313,6 +1847,11 @@ class FeatureRecorder(
     }
 
     private fun pruneOldRows() {
+        // Strict v5.0 Zero Auto-Delete lock until audited ~80% edge
+        if (!autoDeleteEnabled) {
+            lastPruneStatus = "ZERO_AUTO_DELETE_LOCK"
+            return
+        }
         val now = System.currentTimeMillis()
         synchronized(dbLock) {
             val database = db ?: return
