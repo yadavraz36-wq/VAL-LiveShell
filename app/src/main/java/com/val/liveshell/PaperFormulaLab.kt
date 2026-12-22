@@ -1337,4 +1337,39 @@ Respond ONLY with valid JSON matching this schema:
     private fun encryptSecret(plain: String): String? {
         return try {
             val key = getOrCreateSecretKey() ?: return null
-            val cipher = Cipher.getInstance("AES/
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + ct.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(ct, 0, combined, iv.size, ct.size)
+            Base64.encodeToString(combined, Base64.NO_WRAP)
+        } catch (t: Throwable) {
+            Log.w(TAG, "encryptSecret failed", t)
+            null
+        }
+    }
+
+    private fun readGeminiApiKey(): String {
+        val enc = prefs.getString(PREF_KEY_ENC, null)
+        if (!enc.isNullOrBlank()) {
+            try {
+                val key = getOrCreateSecretKey()
+                if (key != null) {
+                    val combined = Base64.decode(enc, Base64.NO_WRAP)
+                    if (combined.size > 12) {
+                        val iv = combined.copyOfRange(0, 12)
+                        val ct = combined.copyOfRange(12, combined.size)
+                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                        return String(cipher.doFinal(ct), Charsets.UTF_8)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "decryptSecret failed", t)
+            }
+        }
+        return sessionApiKeyFallback
+    }
+}
