@@ -227,7 +227,7 @@ class PaperFormulaLab(
         private const val PREF_MODEL = "gemini_model"
         private const val KEYSTORE_ALIAS = "val_predik_gemini_key_v1"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val DEFAULT_MODEL = "gemini-2.5-flash"
+        private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
         private const val FILE_FORMULA = "formula.json"
         private const val FILE_CANDIDATES = "formula_candidates.json"
@@ -725,7 +725,6 @@ class PaperFormulaLab(
         formula: FormulaSpec
     ): Double {
         if (obsFresh && obs.poolUp > 0.0 && obs.poolDown > 0.0) {
-            // Keep payout conservative inside realistic bounds
             return formula.payoutMult.coerceIn(1.1, 3.0)
         }
         return formula.payoutMult.coerceIn(1.1, 3.0)
@@ -761,7 +760,6 @@ class PaperFormulaLab(
             put("anom", ev.anomalyTag)
         }.toString()
 
-        // Hard safety / data quality gates
         if (!snap.feedValid || snap.settlePrice <= 0.0) {
             return EvalResult("SKIP", 0.0, "INVALID_FEED:${snap.invalidReason}", compactFeatures)
         }
@@ -804,14 +802,9 @@ class PaperFormulaLab(
         val sOfiZ = clamp(snap.ofiZScore, -3.5, 3.5) * f.wOfiZ * 0.5
         val sBasis = clamp(snap.spotPerpBasis / basisScale, -2.0, 2.0) * f.wBasis
 
-        // Bid wall pulled -> downward pressure; Ask wall pulled -> upward pressure
         val sPull = clamp((snap.wallPulledAskUsd2s - snap.wallPulledBidUsd2s) / pullScale, -2.5, 2.5) * f.wWallPull
-        // Short liqs (forced buys) -> upward; Long liqs (forced sells) -> downward
         val sLiq = clamp((snap.liqShortUsd5s - snap.liqLongUsd5s) / liqScale, -2.5, 2.5) * f.wLiq
 
-        // Polarity matches MultiExchangeFeed.kt:
-        // BULL_ABSORB = strong buying CVD without upward price move -> passive ask wall absorbing buyers (bearish trap)
-        // BEAR_ABSORB = strong selling CVD without downward price move -> passive bid wall absorbing sellers (bullish trap)
         val sAbs = when (snap.absorptionFlag) {
             "BULL_ABSORB" -> -1.0 * f.wAbsorption
             "BEAR_ABSORB" -> 1.0 * f.wAbsorption
@@ -831,7 +824,6 @@ class PaperFormulaLab(
             clamp(dir * c.bodyRatio * 0.7 + wickBias * 0.6, -1.5, 1.5) * f.wCandle1s
         } else 0.0
 
-        // Predik gap = predikPx - settlePx; negative gap means exchange already moved UP ahead of Predik
         val sGap = if (ev.predikPrice > 0.0) {
             clamp(-ev.predikGap / gapScale, -2.0, 2.0) * f.wPredikGap
         } else 0.0
