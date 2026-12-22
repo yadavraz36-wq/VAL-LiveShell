@@ -23,16 +23,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.round
 import kotlin.math.sqrt
 
 /**
- * VAL OS — predik-lab native aggr-style multi-exchange microstructure stream.
+ * VAL OS v5.0 — Multi-exchange microstructure stream (Binance primary + cross-venue).
  * Core L2+Trade+Liq venues (4): Binance Futures, Binance Spot, Bybit Linear, OKX Swap.
  * Extra aggr Tape+Liq venues (6): Binance COIN-M, Bybit Inverse, Coinbase, Bitstamp, Deribit, BitMEX.
- * Public read-only WebSockets only (no API keys, no order execution).
+ * Public read-only WebSockets + lightweight Binance REST seed (24h ticker & 1m klines).
  *
- * Emits a lightweight MarketSnapshot every 250ms (4/sec) and exposes full 1s/5s OHLCV bars,
- * synced CVD series, trade tape, and liquidation tape via getChartAndTapeJson().
+ * Preserves full Build #34 API compatibility and exposes native v5.0 adapters for
+ * ControlEngineV5 (1s OHLC, 1m/5m/15m/24h MTF, OrderFlowSnapshot, jump guard)
+ * and VisualSpikeArchive (RawTelemetry).
  */
 class MultiExchangeFeed(
     private val listener: Listener
@@ -242,7 +244,17 @@ class MultiExchangeFeed(
         val tapeTop: List<TapeItem> = emptyList(),
         val liqTop: List<TapeItem> = emptyList(),
         val tapeMinUsd: Double = 50_000.0,
-        val liqMinUsd: Double = 35_000.0
+        val liqMinUsd: Double = 35_000.0,
+        // v5.0 trailing optional telemetry (preserves Build #34 callers)
+        val binancePrice: Double = 0.0,
+        val oneMinMoveUsd: Double = 0.0,
+        val oneMinRangeUsd: Double = 0.0,
+        val fiveMinAvg1mRangeUsd: Double = 0.0,
+        val fiveMinFlips: Int = 0,
+        val fifteenMinRangeUsd: Double = 0.0,
+        val twentyFourHourMoveUsd: Double = 0.0,
+        val orderRateRatio: Double = 1.0,
+        val feedJumpDetected: Boolean = false
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("ts", tsMs)
@@ -319,6 +331,16 @@ class MultiExchangeFeed(
             if (liqTop.isNotEmpty()) {
                 put("liqTop", JSONArray().apply { liqTop.forEach { put(it.toJson()) } })
             }
+            // v5.0 telemetry
+            put("bnPx", round2(binancePrice))
+            put("mv1m", round2(oneMinMoveUsd))
+            put("rng1m", round2(oneMinRangeUsd))
+            put("rng5mAvg", round2(fiveMinAvg1mRangeUsd))
+            put("flips5m", fiveMinFlips)
+            put("rng15m", round2(fifteenMinRangeUsd))
+            put("mv24h", round2(twentyFourHourMoveUsd))
+            put("ordRate", round2(orderRateRatio))
+            put("jump", feedJumpDetected)
         }
     }
 
@@ -354,6 +376,31 @@ class MultiExchangeFeed(
     private data class CvdSecPoint(
         val secEpoch: Long,
         val cvd: Double
+    )
+
+    private data class Bar1m(
+        val minEpoch: Long,
+        val open: Double,
+        val high: Double,
+        val low: Double,
+        val close: Double,
+        val aggBuyUsd: Double,
+        val aggSellUsd: Double,
+        val settleVolUsd: Double,
+        val prints: Int
+    ) {
+        val range: Double get() = max(0.0, high - low)
+    }
+
+    private data class LargePrintRec(
+        val tsWallMs: Long,
+        val elapsedMs: Long,
+        val usd: Double
+    )
+
+    private data class SettleVolPoint(
+        val elapsedMs: Long,
+        val usd: Double
     )
 
     private class VenueRuntime(val venue: Venue) {
@@ -402,21 +449,37 @@ class MultiExchangeFeed(
         private const val URL_BITMEX =
             "wss://ws.bitmex.com/realtime?subscribe=trade:XBTUSD,liquidation:XBTUSD"
 
+        // Public Binance REST endpoints (zero API key, seed only)
+        private const val REST_FUT_24H = "https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=BTCUSDT"
+        private const val REST_SPOT_24H = "https://api.binance.com/api/v3/ticker/24hr?symbol=BTCUSDT"
+        private const val REST_FUT_KLINES_1M = "https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&limit=20"
+        private const val REST_SPOT_KLINES_1M = "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=20"
+        private const val REST_POLL_INTERVAL_SEC = 60L
+
         private const val EMIT_INTERVAL_MS = 250L
         private const val HEARTBEAT_INTERVAL_SEC = 20L
         private const val TRADE_RETENTION_MS = 10_000L
         private const val LIQ_RETENTION_MS = 10_000L
         private const val WALL_RETENTION_MS = 3_000L
         private const val HISTORY_RETENTION_MS = 35_000L
+        private const val SETTLE_VOL_RETENTION_MS = 65_000L
         private const val OFI_RETENTION_MS = 60_000L
         private const val OKX_MAX_LEVELS = 60
 
         private const val MAX_BARS_1S = 180
         private const val MAX_BARS_5S = 120
+        private const val MAX_BARS_1M = 60
         private const val MAX_TAPE_TRADES = 120
         private const val MAX_TAPE_LIQS = 60
         private const val TAPE_TRADE_FLOOR_USD = 10_000.0
         private const val TAPE_LIQ_FLOOR_USD = 5_000.0
+
+        // v5.0 Jump & large-print detection
+        private const val LARGE_PRINT_TRACK_USD = 100_000.0
+        private const val LARGE_PRINT_RETENTION_MS = 15_000L
+        private const val FEED_JUMP_PRICE_USD = 32.0
+        private const val FEED_JUMP_MAX_USD_FLOW = 25_000.0
+        private const val FEED_JUMP_LATCH_MS = 2_500L
 
         private const val WALL_PULL = 0
         private const val WALL_ADD = 1
@@ -444,10 +507,10 @@ class MultiExchangeFeed(
         }
 
         private fun round2(v: Double): Double =
-            if (v.isFinite()) kotlin.math.round(v * 100.0) / 100.0 else 0.0
+            if (v.isFinite()) round(v * 100.0) / 100.0 else 0.0
 
         private fun round4(v: Double): Double =
-            if (v.isFinite()) kotlin.math.round(v * 10_000.0) / 10_000.0 else 0.0
+            if (v.isFinite()) round(v * 10_000.0) / 10_000.0 else 0.0
     }
 
     @Volatile
@@ -463,7 +526,13 @@ class MultiExchangeFeed(
         .retryOnConnectionFailure(true)
         .build()
 
+    private val restClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
+
     private var scheduler: ScheduledExecutorService? = null
+    private var restScheduler: ScheduledExecutorService? = null
     private val runtimes = Venue.values().associateWith { VenueRuntime(it) }
 
     // Protected by `lock`
@@ -473,9 +542,13 @@ class MultiExchangeFeed(
     private val settlePxHistory = ArrayDeque<PointRec>()
     private val cvdHistory = ArrayDeque<PointRec>()
     private val ofiHistory = ArrayDeque<PointRec>()
+    private val settleVolHistory = ArrayDeque<SettleVolPoint>()
+    private val largeBuys = ArrayDeque<LargePrintRec>()
+    private val largeSells = ArrayDeque<LargePrintRec>()
 
     private val bars1sHist = ArrayDeque<OhlcvBar>()
     private val bars5sHist = ArrayDeque<OhlcvBar>()
+    private val bars1mHist = ArrayDeque<Bar1m>()
     private val cvd1sHist = ArrayDeque<CvdSecPoint>()
     private val recentTape = ArrayDeque<TapeItem>()
     private val recentLiqTape = ArrayDeque<TapeItem>()
@@ -486,6 +559,18 @@ class MultiExchangeFeed(
     private var curBar1s: OhlcvBar? = null
     private var curBar5s: OhlcvBar? = null
     private var prevBar5s: OhlcvBar? = null
+    private var curBar1m: Bar1m? = null
+
+    // v5.0 jump detection & REST 24h ticker baseline
+    private var prevSettleTradePx: Double = 0.0
+    private var prevSettleTradeElapsedMs: Long = 0L
+    private var prevSettleTradeCvd: Double = 0.0
+    private var lastFeedJumpElapsedMs: Long = 0L
+    private var ticker24hMoveUsd: Double = 0.0
+    private var ticker24hRangeUsd: Double = 0.0
+    private var ticker24hVolPerSec: Double = 0.0
+    private var ticker24hUpdatedAtMs: Long = 0L
+
     @Volatile private var activeSettleVenue: Venue = Venue.BINANCE_FUT
 
     fun isRunning(): Boolean = running.get()
@@ -524,6 +609,11 @@ class MultiExchangeFeed(
         }
         scheduler = exec
 
+        val rExec = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "VAL-MarketRest").apply { isDaemon = true }
+        }
+        restScheduler = rExec
+
         val cfg = config
         Venue.values().forEach { v ->
             if (v.hasBook || cfg.enableExtraVenues) {
@@ -544,6 +634,12 @@ class MultiExchangeFeed(
             if (!running.get()) return@scheduleAtFixedRate
             sendAppHeartbeats()
         }, HEARTBEAT_INTERVAL_SEC, HEARTBEAT_INTERVAL_SEC, TimeUnit.SECONDS)
+
+        // Background REST seed for 24h macro guard + 15m/5m kline warm-up (zero latency on WS)
+        rExec.scheduleAtFixedRate({
+            if (!running.get()) return@scheduleAtFixedRate
+            pollBinanceRestMacroSafe()
+        }, 0L, REST_POLL_INTERVAL_SEC, TimeUnit.SECONDS)
     }
 
     fun stop() {
@@ -551,6 +647,8 @@ class MultiExchangeFeed(
         runtimes.values.forEach { rt -> closeVenueSocket(rt, "predik-lab pause") }
         scheduler?.shutdownNow()
         scheduler = null
+        restScheduler?.shutdownNow()
+        restScheduler = null
     }
 
     fun resetSessionCounters() {
@@ -561,8 +659,12 @@ class MultiExchangeFeed(
             settlePxHistory.clear()
             cvdHistory.clear()
             ofiHistory.clear()
+            settleVolHistory.clear()
+            largeBuys.clear()
+            largeSells.clear()
             bars1sHist.clear()
             bars5sHist.clear()
+            bars1mHist.clear()
             cvd1sHist.clear()
             recentTape.clear()
             recentLiqTape.clear()
@@ -572,7 +674,208 @@ class MultiExchangeFeed(
             curBar1s = null
             curBar5s = null
             prevBar5s = null
+            curBar1m = null
+            prevSettleTradePx = 0.0
+            prevSettleTradeElapsedMs = 0L
+            prevSettleTradeCvd = 0.0
+            lastFeedJumpElapsedMs = 0L
             runtimes.values.forEach { it.cvd = 0.0 }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // VAL OS v5.0 Native Adapters (ControlEngineV5 & VisualSpikeArchive)
+    // -------------------------------------------------------------------------
+
+    fun getControlCandle1sListV5(maxCount: Int = 120): List<ControlEngineV5.Candle1s> {
+        val cap = maxCount.coerceIn(5, MAX_BARS_1S)
+        synchronized(lock) {
+            val all = ArrayList<OhlcvBar>(bars1sHist.size + 1)
+            all.addAll(bars1sHist)
+            curBar1s?.let { all.add(it) }
+            val start = max(0, all.size - cap)
+            val out = ArrayList<ControlEngineV5.Candle1s>(all.size - start)
+            for (i in start until all.size) {
+                val b = all[i]
+                out.add(
+                    ControlEngineV5.Candle1s(
+                        epochSec = b.secEpoch,
+                        open = b.open,
+                        high = b.high,
+                        low = b.low,
+                        close = b.close,
+                        volumeUsd = b.aggBuyUsd + b.aggSellUsd,
+                        buyVolumeUsd = b.aggBuyUsd,
+                        sellVolumeUsd = b.aggSellUsd,
+                        cvdEnd = b.cvdClose,
+                        tradeCount = b.prints
+                    )
+                )
+            }
+            return out
+        }
+    }
+
+    fun getLatestCandle1sV5(): ControlEngineV5.Candle1s? {
+        synchronized(lock) {
+            val b = curBar1s ?: bars1sHist.peekLast() ?: return null
+            return ControlEngineV5.Candle1s(
+                epochSec = b.secEpoch,
+                open = b.open,
+                high = b.high,
+                low = b.low,
+                close = b.close,
+                volumeUsd = b.aggBuyUsd + b.aggSellUsd,
+                buyVolumeUsd = b.aggBuyUsd,
+                sellVolumeUsd = b.aggSellUsd,
+                cvdEnd = b.cvdClose,
+                tradeCount = b.prints
+            )
+        }
+    }
+
+    fun getMultiTimeframeSnapshotV5(nowMs: Long = System.currentTimeMillis()): ControlEngineV5.MultiTimeframeSnapshot {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        synchronized(lock) {
+            return buildMultiTimeframeLocked(nowMs, nowElapsed)
+        }
+    }
+
+    fun getOrderFlowSnapshotV5(
+        aggrDisplayPrice: Double = Double.NaN,
+        spikeSideHint: ControlEngineV5.Side = ControlEngineV5.Side.NONE
+    ): ControlEngineV5.OrderFlowSnapshot {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        synchronized(lock) {
+            trimTrades(nowElapsed)
+            trimLiqs(nowElapsed)
+            trimLargePrints(nowElapsed)
+            trimHistory(cvdHistory, nowElapsed, HISTORY_RETENTION_MS)
+            trimHistory(settlePxHistory, nowElapsed, HISTORY_RETENTION_MS)
+
+            val bfPx = runtimes.getValue(Venue.BINANCE_FUT).lastPrice
+            val bsPx = runtimes.getValue(Venue.BINANCE_SPOT).lastPrice
+            val bbPx = runtimes.getValue(Venue.BYBIT_LIN).lastPrice
+            val okxPx = runtimes.getValue(Venue.OKX_SWAP).lastPrice
+
+            val binancePx = when {
+                bfPx > 0.0 -> bfPx
+                bsPx > 0.0 -> bsPx
+                else -> Double.NaN
+            }
+
+            var buyUsd3s = 0.0
+            var sellUsd3s = 0.0
+            var buyCnt3s = 0
+            var sellCnt3s = 0
+            for (t in trades) {
+                if (nowElapsed - t.elapsedMs <= 3_000L) {
+                    if (t.isBuy) {
+                        buyUsd3s += t.usd
+                        buyCnt3s++
+                    } else {
+                        sellUsd3s += t.usd
+                        sellCnt3s++
+                    }
+                }
+            }
+
+            var liqLong5s = 0.0
+            var liqShort5s = 0.0
+            for (l in liqs) {
+                if (nowElapsed - l.elapsedMs <= 5_000L) {
+                    if (l.isLongLiq) liqLong5s += l.usd else liqShort5s += l.usd
+                }
+            }
+
+            val effSettle = pickEffectiveSettleVenue(nowElapsed, config)
+            val settleRt = runtimes.getValue(effSettle)
+            val settlePx = settleRt.lastPrice
+            val mv3 = deltaSince(settlePxHistory, settlePx, nowElapsed, 3_000L)
+            val effSide = if (spikeSideHint != ControlEngineV5.Side.NONE) {
+                spikeSideHint
+            } else if (mv3 >= 0.0) {
+                ControlEngineV5.Side.UP
+            } else {
+                ControlEngineV5.Side.DOWN
+            }
+            // UP move fueled by short liquidations; DOWN move fueled by long liquidations
+            val sameLiq = if (effSide == ControlEngineV5.Side.UP) liqShort5s else liqLong5s
+            val oppLiq = if (effSide == ControlEngineV5.Side.UP) liqLong5s else liqShort5s
+
+            val maxLargeBuy = largeBuys.maxByOrNull { it.usd }
+            val maxLargeSell = largeSells.maxByOrNull { it.usd }
+
+            val dCvd3 = deltaSince(cvdHistory, cvdTotal, nowElapsed, 3_000L)
+            val dCvd1 = deltaSince(cvdHistory, cvdTotal, nowElapsed, 1_000L)
+            val totalUsd3s = buyUsd3s + sellUsd3s
+            val totalCnt3s = buyCnt3s + sellCnt3s
+            val latencyMs = max(0L, settleRt.lastAdjustedLagMs)
+            val jumpFlag = lastFeedJumpElapsedMs > 0L && (nowElapsed - lastFeedJumpElapsedMs) <= FEED_JUMP_LATCH_MS
+
+            return ControlEngineV5.OrderFlowSnapshot(
+                binancePrice = binancePx,
+                bybitPrice = if (bbPx > 0.0) bbPx else Double.NaN,
+                okxPrice = if (okxPx > 0.0) okxPx else Double.NaN,
+                aggrDisplayPrice = aggrDisplayPrice,
+                cvdNow = cvdTotal,
+                cvdDelta3s = dCvd3,
+                cvdDelta1s = dCvd1,
+                buyFillsUsd3s = buyUsd3s,
+                sellFillsUsd3s = sellUsd3s,
+                buyFillCount3s = buyCnt3s,
+                sellFillCount3s = sellCnt3s,
+                recentLiqSameSideUsd = sameLiq,
+                recentLiqOppSideUsd = oppLiq,
+                lastLargeBuyUsd = maxLargeBuy?.usd ?: 0.0,
+                lastLargeBuyEpochMs = maxLargeBuy?.tsWallMs ?: 0L,
+                lastLargeSellUsd = maxLargeSell?.usd ?: 0.0,
+                lastLargeSellEpochMs = maxLargeSell?.tsWallMs ?: 0L,
+                recentTapeUsdPerSec = totalUsd3s / 3.0,
+                recentPrintsPerSec = totalCnt3s / 3.0,
+                feedLatencyMs = latencyMs,
+                feedJumpDetected = jumpFlag,
+                updatedAtMs = nowWall
+            )
+        }
+    }
+
+    fun getRawTelemetryV5(): VisualSpikeArchive.RawTelemetry {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        synchronized(lock) {
+            trimTrades(nowElapsed)
+            trimHistory(cvdHistory, nowElapsed, HISTORY_RETENTION_MS)
+            trimHistory(settlePxHistory, nowElapsed, HISTORY_RETENTION_MS)
+
+            val bfPx = runtimes.getValue(Venue.BINANCE_FUT).lastPrice
+            val bsPx = runtimes.getValue(Venue.BINANCE_SPOT).lastPrice
+            val binancePx = when {
+                bfPx > 0.0 -> bfPx
+                bsPx > 0.0 -> bsPx
+                else -> Double.NaN
+            }
+            val effSettle = pickEffectiveSettleVenue(nowElapsed, config)
+            val settlePx = runtimes.getValue(effSettle).lastPrice
+            val mv1 = deltaSince(settlePxHistory, settlePx, nowElapsed, 1_000L)
+            val dCvd1 = deltaSince(cvdHistory, cvdTotal, nowElapsed, 1_000L)
+            val dCvd3 = deltaSince(cvdHistory, cvdTotal, nowElapsed, 3_000L)
+
+            var usd3s = 0.0
+            for (t in trades) {
+                if (nowElapsed - t.elapsedMs <= 3_000L) usd3s += t.usd
+            }
+
+            return VisualSpikeArchive.RawTelemetry(
+                binancePrice = binancePx,
+                rawMoveUsdPerSec = mv1,
+                cvdNow = cvdTotal,
+                cvdDelta1s = dCvd1,
+                cvdDelta3s = dCvd3,
+                tapeUsdPerSec = usd3s / 3.0,
+                updatedAtMs = nowWall
+            )
         }
     }
 
@@ -662,6 +965,255 @@ class MultiExchangeFeed(
             put("liqs", outLiqs)
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Binance REST Seed (24h Ticker + 1m Klines, Spot Fallback)
+    // -------------------------------------------------------------------------
+
+    private fun pollBinanceRestMacroSafe() {
+        try {
+            val tickerRaw = fetchRestGet(REST_FUT_24H) ?: fetchRestGet(REST_SPOT_24H)
+            if (tickerRaw != null) {
+                val obj = JSONObject(tickerRaw)
+                val lastPx = obj.optString("lastPrice").toDoubleOrNull() ?: 0.0
+                val openPx = obj.optString("openPrice").toDoubleOrNull() ?: 0.0
+                val highPx = obj.optString("highPrice").toDoubleOrNull() ?: 0.0
+                val lowPx = obj.optString("lowPrice").toDoubleOrNull() ?: 0.0
+                val changeUsd = obj.optString("priceChange").toDoubleOrNull()
+                    ?: if (lastPx > 0.0 && openPx > 0.0) lastPx - openPx else 0.0
+                val quoteVol = obj.optString("quoteVolume").toDoubleOrNull() ?: 0.0
+                if (highPx > 0.0 && lowPx > 0.0) {
+                    synchronized(lock) {
+                        ticker24hMoveUsd = changeUsd
+                        ticker24hRangeUsd = max(0.0, highPx - lowPx)
+                        if (quoteVol > 0.0) ticker24hVolPerSec = quoteVol / 86_400.0
+                        ticker24hUpdatedAtMs = System.currentTimeMillis()
+                    }
+                }
+            }
+
+            val needKlines = synchronized(lock) { bars1mHist.size < 15 }
+            if (needKlines) {
+                val kRaw = fetchRestGet(REST_FUT_KLINES_1M) ?: fetchRestGet(REST_SPOT_KLINES_1M)
+                if (kRaw != null) {
+                    val arr = JSONArray(kRaw)
+                    val curMinEpoch = System.currentTimeMillis() / 60_000L
+                    val seeded = ArrayList<Bar1m>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val k = arr.optJSONArray(i) ?: continue
+                        if (k.length() < 9) continue
+                        val minEpoch = k.optLong(0, 0L) / 60_000L
+                        if (minEpoch <= 0L) continue
+                        val o = k.optString(1).toDoubleOrNull() ?: continue
+                        val h = k.optString(2).toDoubleOrNull() ?: continue
+                        val l = k.optString(3).toDoubleOrNull() ?: continue
+                        val c = k.optString(4).toDoubleOrNull() ?: continue
+                        val qVol = k.optString(7).toDoubleOrNull() ?: 0.0
+                        val nTrades = k.optInt(8, 0)
+                        val buyQ = if (k.length() >= 11) (k.optString(10).toDoubleOrNull() ?: (qVol * 0.5)) else (qVol * 0.5)
+                        val sellQ = max(0.0, qVol - buyQ)
+                        if (minEpoch < curMinEpoch) {
+                            seeded.add(Bar1m(minEpoch, o, h, l, c, buyQ, sellQ, qVol, nTrades))
+                        } else if (minEpoch == curMinEpoch) {
+                            synchronized(lock) {
+                                if (curBar1m == null) {
+                                    curBar1m = Bar1m(minEpoch, o, h, l, c, buyQ, sellQ, qVol, nTrades)
+                                }
+                            }
+                        }
+                    }
+                    if (seeded.isNotEmpty()) {
+                        synchronized(lock) {
+                            val merged = TreeMap<Long, Bar1m>()
+                            for (b in seeded) merged[b.minEpoch] = b
+                            for (b in bars1mHist) merged[b.minEpoch] = b
+                            bars1mHist.clear()
+                            for (b in merged.values) bars1mHist.addLast(b)
+                            while (bars1mHist.size > MAX_BARS_1M) bars1mHist.removeFirst()
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "REST macro seed skipped: ${t.message?.take(60)}")
+        }
+    }
+
+    private fun fetchRestGet(url: String): String? {
+        return try {
+            val req = Request.Builder().url(url).get().build()
+            restClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.string() else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun buildMultiTimeframeLocked(nowMs: Long, nowElapsed: Long): ControlEngineV5.MultiTimeframeSnapshot {
+        trimSettleVol(nowElapsed)
+
+        val effSettle = pickEffectiveSettleVenue(nowElapsed, config)
+        val settlePx = runtimes.getValue(effSettle).lastPrice
+
+        // 1. Rolling 60s window from 1s bars (avoids jagged top-of-minute reset)
+        val list1s = ArrayList<OhlcvBar>(bars1sHist.size + 1)
+        list1s.addAll(bars1sHist)
+        curBar1s?.let { list1s.add(it) }
+        val cutoffSec60 = (nowMs / 1000L) - 60L
+        var oneOpen = 0.0
+        var oneClose = settlePx
+        var oneHigh = Double.NEGATIVE_INFINITY
+        var oneLow = Double.POSITIVE_INFINITY
+        var oneAggVol = 0.0
+        var oneSecCount = 0
+        for (b in list1s) {
+            if (b.secEpoch >= cutoffSec60) {
+                if (oneSecCount == 0) oneOpen = b.open
+                oneClose = b.close
+                if (b.high > oneHigh) oneHigh = b.high
+                if (b.low < oneLow) oneLow = b.low
+                oneAggVol += (b.aggBuyUsd + b.aggSellUsd)
+                oneSecCount++
+            }
+        }
+
+        // Fall back to 1m bar (seeded/live) when fewer than 20s of 1s bars exist
+        val last1mBar = curBar1m ?: bars1mHist.peekLast()
+        if (oneSecCount < 20 && last1mBar != null) {
+            oneOpen = last1mBar.open
+            oneClose = if (settlePx > 0.0) settlePx else last1mBar.close
+            oneHigh = max(last1mBar.high, oneClose)
+            oneLow = min(last1mBar.low, oneClose)
+            oneAggVol = last1mBar.aggBuyUsd + last1mBar.aggSellUsd
+            oneSecCount = 60
+        } else if (settlePx > 0.0) {
+            oneClose = settlePx
+            if (!oneHigh.isFinite()) oneHigh = settlePx
+            if (!oneLow.isFinite()) oneLow = settlePx
+        }
+        val oneMinRange = if (oneHigh.isFinite() && oneLow.isFinite()) max(0.0, oneHigh - oneLow) else 0.0
+        val oneMinAvgVolPerSec = oneAggVol / max(1, oneSecCount).toDouble()
+
+        // 2. 1m bar list for 5m & 15m stats (last 15 bars)
+        val list1m = ArrayList<Bar1m>(bars1mHist.size + 1)
+        list1m.addAll(bars1mHist)
+        curBar1m?.let { list1m.add(it) }
+
+        val last5 = if (list1m.size > 5) list1m.subList(list1m.size - 5, list1m.size) else list1m
+        val fiveOpen = last5.firstOrNull()?.open ?: oneOpen
+        val fiveClose = if (settlePx > 0.0) settlePx else (last5.lastOrNull()?.close ?: oneClose)
+        val fiveAvg1mRange = if (last5.isNotEmpty()) {
+            last5.sumOf { it.range } / last5.size.toDouble()
+        } else {
+            oneMinRange
+        }
+        val fiveAvgVolPerSec = if (last5.isNotEmpty()) {
+            last5.sumOf { it.aggBuyUsd + it.aggSellUsd } / (last5.size * 60.0)
+        } else {
+            oneMinAvgVolPerSec
+        }
+
+        // 5m direction flips via 30s buckets from bars5sHist (10 buckets in 300s)
+        val list5s = ArrayList<OhlcvBar>(bars5sHist.size + 1)
+        list5s.addAll(bars5sHist)
+        curBar5s?.let { list5s.add(it) }
+        val cutoff5mSec = (nowMs / 1000L) - 300L
+        val buckets30s = TreeMap<Long, Pair<Double, Double>>() // bucket -> (open, close)
+        for (b in list5s) {
+            if (b.secEpoch >= cutoff5mSec) {
+                val bk = b.secEpoch / 30L
+                val existing = buckets30s[bk]
+                buckets30s[bk] = if (existing == null) Pair(b.open, b.close) else Pair(existing.first, b.close)
+            }
+        }
+        val fiveFlips = if (buckets30s.size >= 4) {
+            countDirectionFlips(buckets30s.values.toList(), minMoveUsd = 1.5)
+        } else {
+            val tail1m = if (list1m.size > 8) list1m.subList(list1m.size - 8, list1m.size) else list1m
+            countDirectionFlips(tail1m.map { Pair(it.open, it.close) }, minMoveUsd = 2.0)
+        }
+
+        // 15m range & open/close
+        val last15 = if (list1m.size > 15) list1m.subList(list1m.size - 15, list1m.size) else list1m
+        val fifteenOpen = last15.firstOrNull()?.open ?: fiveOpen
+        val fifteenClose = if (settlePx > 0.0) settlePx else (last15.lastOrNull()?.close ?: fiveClose)
+        val fifteenHigh = if (last15.isNotEmpty()) last15.maxOf { it.high } else oneHigh
+        val fifteenLow = if (last15.isNotEmpty()) last15.minOf { it.low } else oneLow
+        val fifteenRange = if (fifteenHigh.isFinite() && fifteenLow.isFinite()) max(0.0, fifteenHigh - fifteenLow) else oneMinRange
+
+        // Apples-to-apples Binance single-venue order rate ratio vs 24h baseline
+        var settleVol60s = 0.0
+        for (sv in settleVolHistory) {
+            if (nowElapsed - sv.elapsedMs <= 60_000L) settleVol60s += sv.usd
+        }
+        val oldestVolElapsed = settleVolHistory.peekFirst()?.elapsedMs ?: nowElapsed
+        val volSpanSec = min(60.0, max(5.0, (nowElapsed - oldestVolElapsed) / 1000.0))
+        val curSettleVolPerSec = if (settleVol60s > 0.0) {
+            settleVol60s / volSpanSec
+        } else if (last1mBar != null) {
+            last1mBar.settleVolUsd / 60.0
+        } else {
+            0.0
+        }
+        val closed1mBaseline = if (bars1mHist.isNotEmpty()) {
+            val sub = bars1mHist.toList().takeLast(15)
+            sub.sumOf { it.settleVolUsd } / (sub.size * 60.0)
+        } else {
+            0.0
+        }
+        val baselineVolPerSec = when {
+            ticker24hVolPerSec > 1_000.0 -> ticker24hVolPerSec
+            closed1mBaseline > 1_000.0 -> closed1mBaseline
+            else -> 0.0
+        }
+        val orderRateRatio = if (baselineVolPerSec > 0.0 && curSettleVolPerSec > 0.0) {
+            (curSettleVolPerSec / baselineVolPerSec).coerceIn(0.0, 20.0)
+        } else {
+            1.0
+        }
+
+        return ControlEngineV5.MultiTimeframeSnapshot(
+            oneMinOpen = if (oneOpen > 0.0) oneOpen else settlePx,
+            oneMinClose = oneClose,
+            oneMinRangeUsd = oneMinRange,
+            oneMinAvgVolumePerSec = oneMinAvgVolPerSec,
+            fiveMinOpen = if (fiveOpen > 0.0) fiveOpen else settlePx,
+            fiveMinClose = fiveClose,
+            fiveMinAvg1mRangeUsd = fiveAvg1mRange,
+            fiveMinFlipCount = fiveFlips,
+            fiveMinAvgVolumePerSec = fiveAvgVolPerSec,
+            fifteenMinOpen = if (fifteenOpen > 0.0) fifteenOpen else settlePx,
+            fifteenMinClose = fifteenClose,
+            fifteenMinRangeUsd = fifteenRange,
+            twentyFourHourMoveUsd = ticker24hMoveUsd,
+            twentyFourHourRangeUsd = ticker24hRangeUsd,
+            currentOrderRateRatio = orderRateRatio,
+            updatedAtMs = nowMs
+        )
+    }
+
+    private fun countDirectionFlips(bars: List<Pair<Double, Double>>, minMoveUsd: Double): Int {
+        var flips = 0
+        var prevDir = 0
+        for ((o, c) in bars) {
+            val diff = c - o
+            val dir = when {
+                diff >= minMoveUsd -> 1
+                diff <= -minMoveUsd -> -1
+                else -> 0
+            }
+            if (dir != 0) {
+                if (prevDir != 0 && dir != prevDir) flips++
+                prevDir = dir
+            }
+        }
+        return flips
+    }
+
+    // -------------------------------------------------------------------------
+    // WebSocket Lifecycle & Venue Parsers
+    // -------------------------------------------------------------------------
 
     private fun toggleExtraVenuesInternal(enable: Boolean) {
         Venue.values().filter { !it.hasBook }.forEach { v ->
@@ -1068,8 +1620,12 @@ class MultiExchangeFeed(
         val root = JSONObject(raw)
         if (root.optString("event") != "trade") return
         val data = root.optJSONObject("data") ?: return
-        val px = data.optDouble("price", Double.NaN).let { if (it.isFinite()) it else data.optString("price").toDoubleOrNull() ?: return }
-        val amt = data.optDouble("amount", Double.NaN).let { if (it.isFinite()) it else data.optString("amount").toDoubleOrNull() ?: return }
+        val px = data.optDouble("price", Double.NaN).let {
+            if (it.isFinite()) it else data.optString("price").toDoubleOrNull() ?: return
+        }
+        val amt = data.optDouble("amount", Double.NaN).let {
+            if (it.isFinite()) it else data.optString("amount").toDoubleOrNull() ?: return
+        }
         val isBuy = data.optInt("type", 0) == 0
         val tsSec = data.optString("timestamp").toLongOrNull() ?: 0L
         if (tsSec > 0L) recordLag(rt, tsSec * 1000L, nowWall)
@@ -1153,6 +1709,13 @@ class MultiExchangeFeed(
                 while (recentTape.size > MAX_TAPE_TRADES) recentTape.removeFirst()
             }
 
+            // Track notable prints (>= $100k) for ControlEngineV5 dynamic opposite-print rule
+            if (usd >= LARGE_PRINT_TRACK_USD) {
+                val targetQ = if (isBuy) largeBuys else largeSells
+                targetQ.addLast(LargePrintRec(nowWall, nowElapsed, usd))
+                trimLargePrints(nowElapsed)
+            }
+
             cvdHistory.addLast(PointRec(nowElapsed, cvdTotal))
             trimHistory(cvdHistory, nowElapsed, HISTORY_RETENTION_MS)
 
@@ -1161,8 +1724,9 @@ class MultiExchangeFeed(
 
             val secEpoch = nowWall / 1000L
             val sec5Epoch = (secEpoch / 5L) * 5L
+            val minEpoch = nowWall / 60_000L
 
-            // Accumulate aggregated multi-venue volume + CVD into active 1s & 5s chart bars
+            // Accumulate aggregated multi-venue volume + CVD into active 1s, 5s & 1m chart bars
             val b1 = curBar1s
             if (b1 != null && b1.secEpoch == secEpoch) {
                 curBar1s = b1.copy(
@@ -1181,8 +1745,33 @@ class MultiExchangeFeed(
                     cvdClose = cvdTotal
                 )
             }
+            val bm = curBar1m
+            if (bm != null && bm.minEpoch == minEpoch) {
+                curBar1m = bm.copy(
+                    aggBuyUsd = bm.aggBuyUsd + if (isBuy) usd else 0.0,
+                    aggSellUsd = bm.aggSellUsd + if (!isBuy) usd else 0.0,
+                    settleVolUsd = bm.settleVolUsd + if (venue == effSettle) usd else 0.0,
+                    prints = bm.prints + 1
+                )
+            }
 
             if (venue == effSettle) {
+                // Single-venue settle volume history for apples-to-apples 24h orderRateRatio
+                settleVolHistory.addLast(SettleVolPoint(nowElapsed, usd))
+                trimSettleVol(nowElapsed)
+
+                // Glitch / feed-jump detection (sudden large tick without CVD support)
+                if (prevSettleTradePx > 0.0 && (nowElapsed - prevSettleTradeElapsedMs) <= 1_500L) {
+                    val stepPx = abs(price - prevSettleTradePx)
+                    val stepCvd = abs(cvdTotal - prevSettleTradeCvd)
+                    if (stepPx >= FEED_JUMP_PRICE_USD && stepCvd < FEED_JUMP_MAX_USD_FLOW) {
+                        lastFeedJumpElapsedMs = nowElapsed
+                    }
+                }
+                prevSettleTradePx = price
+                prevSettleTradeElapsedMs = nowElapsed
+                prevSettleTradeCvd = cvdTotal
+
                 settlePxHistory.addLast(PointRec(nowElapsed, price))
                 trimHistory(settlePxHistory, nowElapsed, HISTORY_RETENTION_MS)
 
@@ -1265,6 +1854,32 @@ class MultiExchangeFeed(
                         low = min(ob5.low, price),
                         close = price,
                         cvdClose = cvdTotal
+                    )
+                }
+
+                // Upgraded 1m OHLCV bar (for 5m & 15m rolling stats)
+                val obm = curBar1m
+                if (obm == null || obm.minEpoch != minEpoch) {
+                    if (obm != null) {
+                        bars1mHist.addLast(obm)
+                        while (bars1mHist.size > MAX_BARS_1M) bars1mHist.removeFirst()
+                    }
+                    curBar1m = Bar1m(
+                        minEpoch = minEpoch,
+                        open = price,
+                        high = price,
+                        low = price,
+                        close = price,
+                        aggBuyUsd = if (isBuy) usd else 0.0,
+                        aggSellUsd = if (!isBuy) usd else 0.0,
+                        settleVolUsd = usd,
+                        prints = 1
+                    )
+                } else {
+                    curBar1m = obm.copy(
+                        high = max(obm.high, price),
+                        low = min(obm.low, price),
+                        close = price
                     )
                 }
             }
@@ -1505,11 +2120,14 @@ class MultiExchangeFeed(
         val ofiZ: Double
         val topTape = ArrayList<TapeItem>(3)
         val topLiq = ArrayList<TapeItem>(2)
+        val mtf: ControlEngineV5.MultiTimeframeSnapshot
+        val jumpFlag: Boolean
 
         synchronized(lock) {
             trimTrades(nowElapsed)
             trimLiqs(nowElapsed)
             trimWallEvents(nowElapsed)
+            trimLargePrints(nowElapsed)
             trimHistory(cvdHistory, nowElapsed, HISTORY_RETENTION_MS)
             trimHistory(settlePxHistory, nowElapsed, HISTORY_RETENTION_MS)
 
@@ -1608,6 +2226,9 @@ class MultiExchangeFeed(
             ofiHistory.addLast(PointRec(nowElapsed, ofiNow))
             trimHistory(ofiHistory, nowElapsed, OFI_RETENTION_MS)
             ofiZ = computeZScore(ofiHistory, ofiNow)
+
+            mtf = buildMultiTimeframeLocked(nowWall, nowElapsed)
+            jumpFlag = lastFeedJumpElapsedMs > 0L && (nowElapsed - lastFeedJumpElapsedMs) <= FEED_JUMP_LATCH_MS
         }
 
         val eff3 = if (abs(dCvd3) > 1_000.0) mv3 / (abs(dCvd3) / 100_000.0) else 0.0
@@ -1626,6 +2247,7 @@ class MultiExchangeFeed(
 
         val bfPx = vPrices[Venue.BINANCE_FUT.key] ?: 0.0
         val bsPx = vPrices[Venue.BINANCE_SPOT.key] ?: 0.0
+        val bnPx = if (bfPx > 0.0) bfPx else bsPx
         val spotPerpBasis = if (bfPx > 0.0 && bsPx > 0.0) bfPx - bsPx else 0.0
 
         val activeCorePrices = listOf(
@@ -1708,7 +2330,16 @@ class MultiExchangeFeed(
             tapeTop = topTape,
             liqTop = topLiq,
             tapeMinUsd = cfg.tapeMinUsd,
-            liqMinUsd = cfg.liqMinUsd
+            liqMinUsd = cfg.liqMinUsd,
+            binancePrice = bnPx,
+            oneMinMoveUsd = mtf.oneMinClose - mtf.oneMinOpen,
+            oneMinRangeUsd = mtf.oneMinRangeUsd,
+            fiveMinAvg1mRangeUsd = mtf.fiveMinAvg1mRangeUsd,
+            fiveMinFlips = mtf.fiveMinFlipCount,
+            fifteenMinRangeUsd = mtf.fifteenMinRangeUsd,
+            twentyFourHourMoveUsd = mtf.twentyFourHourMoveUsd,
+            orderRateRatio = mtf.currentOrderRateRatio,
+            feedJumpDetected = jumpFlag
         )
     }
 
@@ -1752,6 +2383,21 @@ class MultiExchangeFeed(
     private fun trimWallEvents(nowElapsed: Long) {
         while (wallEvents.isNotEmpty() && nowElapsed - wallEvents.peekFirst()!!.elapsedMs > WALL_RETENTION_MS) {
             wallEvents.removeFirst()
+        }
+    }
+
+    private fun trimLargePrints(nowElapsed: Long) {
+        while (largeBuys.isNotEmpty() && nowElapsed - largeBuys.peekFirst()!!.elapsedMs > LARGE_PRINT_RETENTION_MS) {
+            largeBuys.removeFirst()
+        }
+        while (largeSells.isNotEmpty() && nowElapsed - largeSells.peekFirst()!!.elapsedMs > LARGE_PRINT_RETENTION_MS) {
+            largeSells.removeFirst()
+        }
+    }
+
+    private fun trimSettleVol(nowElapsed: Long) {
+        while (settleVolHistory.isNotEmpty() && nowElapsed - settleVolHistory.peekFirst()!!.elapsedMs > SETTLE_VOL_RETENTION_MS) {
+            settleVolHistory.removeFirst()
         }
     }
 
