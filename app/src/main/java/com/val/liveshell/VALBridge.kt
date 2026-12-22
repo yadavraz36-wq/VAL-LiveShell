@@ -76,6 +76,27 @@ class VALBridge(
         onDispatchEvent("val:gemini_command", payload)
     }
 
+    // VAL OS v5.0 live event relays to WebView UI
+    private val v5DecisionHandler: (String) -> Unit = { payload ->
+        onDispatchEvent("val:v5_decision", payload)
+    }
+
+    private val v5ChallengerHandler: (String) -> Unit = { payload ->
+        onDispatchEvent("val:v5_challenger", payload)
+    }
+
+    private val v5RoundSettledHandler: (String) -> Unit = { payload ->
+        onDispatchEvent("val:v5_round_settled", payload)
+    }
+
+    private val v5KeepAwakeHandler: (String) -> Unit = { payload ->
+        onDispatchEvent("val:v5_keepawake", payload)
+    }
+
+    private val v5WarningHandler: (String) -> Unit = { payload ->
+        onDispatchEvent("val:v5_warning", payload)
+    }
+
     init {
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -84,6 +105,11 @@ class VALBridge(
         }
         VALCoreService.screenCaptureProvider = captureProvider
         VALCoreService.onGeminiCommandResult = geminiResultHandler
+        VALCoreService.onV5Decision = v5DecisionHandler
+        VALCoreService.onV5ChallengerCall = v5ChallengerHandler
+        VALCoreService.onV5RoundSettled = v5RoundSettledHandler
+        VALCoreService.onV5KeepAwake = v5KeepAwakeHandler
+        VALCoreService.onV5Warning = v5WarningHandler
     }
 
     private fun getModulesDir(): File {
@@ -215,6 +241,11 @@ class VALBridge(
     @JavascriptInterface
     fun predikGetLastDomState(): String {
         return VALAccessibilityService.instance?.getLastPredikStateJson() ?: "{}"
+    }
+
+    @JavascriptInterface
+    fun predikGetLastV5Meta(): String {
+        return VALAccessibilityService.instance?.getLastV5PredikMetaJson() ?: "{}"
     }
 
     @JavascriptInterface
@@ -705,6 +736,9 @@ class VALBridge(
         val voltageMv = bIntent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
         val ips = radarEngine.getNetworkIps()
         val brainObj = runCatching { JSONObject(brain.getBrainStatus()) }.getOrDefault(JSONObject())
+        val v5Dec = runCatching { JSONObject(VALCoreService.lastV5DecisionJson) }.getOrDefault(JSONObject())
+        val v5Anchor = runCatching { JSONObject(VALCoreService.lastV5AnchorJson) }.getOrDefault(JSONObject())
+        val v5Keep = runCatching { JSONObject(VALCoreService.lastV5KeepAwakeJson) }.getOrDefault(JSONObject())
 
         return JSONObject().apply {
             put("battery", getBatteryLevel())
@@ -728,6 +762,12 @@ class VALBridge(
             put("modelRunning", brainObj.optBoolean("running", false))
             put("modelReady", brainObj.optBoolean("ready", false))
             put("model", brainObj.optString("model", ""))
+            put("v5Version", "5.0")
+            put("v5Action", v5Dec.optString("action", ""))
+            put("v5Mausam", v5Dec.optString("mausam", ""))
+            put("v5Synced", v5Anchor.optBoolean("bothSynced", false))
+            put("v5KeepAwake", v5Keep.optBoolean("active", false))
+            put("v5AggrDetected", VALAccessibilityService.lastAggrWindowDetected)
         }.toString()
     }
 
@@ -771,7 +811,7 @@ class VALBridge(
         cm.setPrimaryClip(ClipData.newPlainText("VAL", text))
     }
 
-    // ==================== 19. PREDIK-LAB v3.5 (PAPER OBSERVATION + GEMINI + HOT MODULES) ====================
+    // ==================== 19. PREDIK-LAB v3.5 (PRESERVED) ====================
     @JavascriptInterface
     fun predikGetStatus(): String = VALCoreService.getPredikStatusJson()
 
@@ -964,12 +1004,205 @@ class VALBridge(
         return """{"ok":false,"error":"SERVICE_STOPPED"}"""
     }
 
+    // ==================== 20. VAL OS v5.0 (CONTROL, ARCHIVE, KEEPAWAKE, CHALLENGER) ====================
+    @JavascriptInterface
+    fun predikUpdateObservationV5(
+        price: Double,
+        phase: String,
+        remainingMs: Long,
+        poolUp: Double,
+        poolDown: Double,
+        roundId: String,
+        multUp: Double,
+        multDown: Double,
+        recentOutcomes: String,
+        targetPrice: Double,
+        tabSeconds: Int,
+        synced: Boolean,
+        lockEpochMs: Long,
+        v5Phase: String,
+        poolInr: Double,
+        wrongTab: Boolean
+    ): Boolean {
+        VALCoreService.updatePredikObservationFull(
+            price = price,
+            phase = phase,
+            remainingMs = remainingMs,
+            poolUp = poolUp,
+            poolDown = poolDown,
+            roundId = roundId,
+            multUp = multUp,
+            multDown = multDown,
+            recentOutcomes = recentOutcomes,
+            targetPrice = targetPrice,
+            tabSeconds = tabSeconds,
+            synced = synced,
+            lockEpochMs = lockEpochMs,
+            v5Phase = v5Phase,
+            poolInr = poolInr,
+            wrongTab = wrongTab
+        )
+        return VALCoreService.instance != null
+    }
+
+    @JavascriptInterface
+    fun predikV5GetStatus(): String = VALCoreService.getV5StatusJson()
+
+    @JavascriptInterface
+    fun predikV5GetScoreboard(): String = VALCoreService.getV5ScoreboardJson()
+
+    @JavascriptInterface
+    fun predikV5GetChallenger(): String = VALCoreService.getV5ChallengerJson()
+
+    @JavascriptInterface
+    fun predikV5GetChallengerHistory(limit: Int): String {
+        return VALCoreService.getV5ChallengerHistoryJson(limit.coerceIn(1, 1000))
+    }
+
+    @JavascriptInterface
+    fun predikV5GetArchiveStatus(): String = VALCoreService.getV5ArchiveStatusJson()
+
+    @JavascriptInterface
+    fun predikV5GetArchivedRounds(limit: Int): String {
+        return VALCoreService.getV5ArchivedRoundsJson(limit.coerceIn(1, 1000))
+    }
+
+    @JavascriptInterface
+    fun predikV5GetKeepAwake(): String = VALCoreService.getV5KeepAwakeJson()
+
+    @JavascriptInterface
+    fun predikV5GetCaptureStats(): String = VALCoreService.getV5CaptureStatsJson()
+
+    @JavascriptInterface
+    fun predikV5GetRoundsByMausam(mausam: String, limit: Int): String {
+        return VALCoreService.getV5RoundsByMausamJson(mausam, limit.coerceIn(1, 1000))
+    }
+
+    @JavascriptInterface
+    fun predikV5GetStorageHealth(): String = VALCoreService.getV5StorageHealthJson()
+
+    @JavascriptInterface
+    fun predikV5SetPaused(paused: Boolean): String = VALCoreService.setV5Paused(paused)
+
+    @JavascriptInterface
+    fun predikV5TriggerKillSwitch(): String = VALCoreService.triggerV5KillSwitch()
+
+    @JavascriptInterface
+    fun predikV5ClearKillSwitch(): String = VALCoreService.clearV5KillSwitch()
+
+    @JavascriptInterface
+    fun predikV5SetKeepAwakeManual(enabled: Boolean): String {
+        return VALCoreService.setV5KeepAwakeManual(enabled)
+    }
+
+    @JavascriptInterface
+    fun predikV5SetGentleDim(enabled: Boolean, level: Float): String {
+        val effLevel = if (level.isFinite() && level > 0f) {
+            level
+        } else {
+            ScreenKeepAwakeManager.DEFAULT_DIM_BRIGHTNESS
+        }
+        return VALCoreService.setV5GentleDim(enabled, effLevel)
+    }
+
+    @JavascriptInterface
+    fun predikV5SetScreenCaptureEnabled(enabled: Boolean): String {
+        return VALCoreService.setV5ScreenCaptureEnabled(enabled)
+    }
+
+    @JavascriptInterface
+    fun predikV5SetArchiveEnabled(enabled: Boolean): String {
+        return VALCoreService.setV5ArchiveEnabled(enabled)
+    }
+
+    @JavascriptInterface
+    fun predikV5SetSaveSplitFrame(enabled: Boolean): String {
+        return VALCoreService.setV5SaveSplitFrame(enabled)
+    }
+
+    @JavascriptInterface
+    fun predikV5SetArchiveIntervalMs(intervalMs: Long): String {
+        return VALCoreService.setV5ArchiveIntervalMs(intervalMs)
+    }
+
+    @JavascriptInterface
+    fun predikV5SetManualBounds(
+        predikLeft: Float,
+        predikTop: Float,
+        predikRight: Float,
+        predikBottom: Float,
+        aggrLeft: Float,
+        aggrTop: Float,
+        aggrRight: Float,
+        aggrBottom: Float
+    ): String {
+        return VALCoreService.setV5ManualBounds(
+            predikLeft, predikTop, predikRight, predikBottom,
+            aggrLeft, aggrTop, aggrRight, aggrBottom
+        )
+    }
+
+    @JavascriptInterface
+    fun predikV5ClearManualBounds(): String = VALCoreService.clearV5ManualBounds()
+
+    @JavascriptInterface
+    fun predikV5ForceRecalibrate(): String = VALCoreService.forceV5Recalibrate()
+
+    @JavascriptInterface
+    fun predikV5TriggerFrameCaptureNow(): String = VALCoreService.triggerV5FrameCaptureNow()
+
+    @JavascriptInterface
+    fun predikV5TriggerChallengerAudit(): String = VALCoreService.triggerV5ChallengerAudit()
+
+    @JavascriptInterface
+    fun predikV5ReloadNewsCalendar(): String = VALCoreService.reloadV5NewsCalendar()
+
+    @JavascriptInterface
+    fun predikV5SetNewsCalendarJson(rawJson: String): String {
+        return VALCoreService.setV5NewsCalendarJson(rawJson)
+    }
+
+    @JavascriptInterface
+    fun predikV5SetEdge80Achieved(achieved: Boolean): String {
+        return VALCoreService.setV5Edge80Achieved(achieved)
+    }
+
+    @JavascriptInterface
+    fun predikV5SetAutoDeleteEnabled(enabled: Boolean): String {
+        return VALCoreService.setV5AutoDeleteEnabled(enabled)
+    }
+
+    @JavascriptInterface
+    fun predikV5RecordRoundResultManual(
+        roundId: String,
+        lockPrice: Double,
+        settlePrice: Double,
+        synced: Boolean
+    ): String {
+        return VALCoreService.recordV5RoundResultManual(roundId, lockPrice, settlePrice, synced)
+    }
+
     fun shutdown() {
         if (VALCoreService.screenCaptureProvider === captureProvider) {
             VALCoreService.screenCaptureProvider = null
         }
         if (VALCoreService.onGeminiCommandResult === geminiResultHandler) {
             VALCoreService.onGeminiCommandResult = null
+        }
+        if (VALCoreService.onV5Decision === v5DecisionHandler) {
+            VALCoreService.onV5Decision = null
+        }
+        if (VALCoreService.onV5ChallengerCall === v5ChallengerHandler) {
+            VALCoreService.onV5ChallengerCall = null
+        }
+        if (VALCoreService.onV5RoundSettled === v5RoundSettledHandler) {
+            VALCoreService.onV5RoundSettled = null
+        }
+        if (VALCoreService.onV5KeepAwake === v5KeepAwakeHandler) {
+            VALCoreService.onV5KeepAwake = null
+        }
+        if (VALCoreService.onV5Warning === v5WarningHandler) {
+            VALCoreService.onV5Warning = null
         }
         runCatching { asyncPool.shutdownNow() }
         runCatching { tts?.stop(); tts?.shutdown() }
