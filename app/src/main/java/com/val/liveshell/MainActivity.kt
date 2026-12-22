@@ -85,6 +85,7 @@ class MainActivity : Activity() {
     private var bootWatchdogRunnable: Runnable? = null
     private var bootPending = false
     private var bootFatalErrors = 0
+    @Volatile private var isActivityVisible = false
 
     private val defaultHtml = """
 <!DOCTYPE html>
@@ -92,24 +93,96 @@ class MainActivity : Activity() {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>VAL OS Microkernel v3.4</title>
+<title>VAL OS v3.4 — predik-lab</title>
 <style>
   html,body{margin:0;padding:0;width:100%;height:100%;background:#04070d;color:#d6f0ff;font-family:monospace;display:flex;align-items:center;justify-content:center;flex-direction:column;text-align:center;}
-  h1{color:#00e5ff;letter-spacing:3px;margin:0 0 10px;}
-  p{opacity:.75;max-width:540px;line-height:1.5;padding:0 16px;}
-  .badge{margin-top:16px;padding:10px 16px;border:1px solid #00e5ff55;border-radius:8px;background:#0a1628;font-size:13px;}
+  h1{color:#00e5ff;letter-spacing:2px;margin:0 0 8px;font-size:22px;}
+  p{opacity:.75;max-width:560px;line-height:1.45;padding:0 16px;font-size:12px;margin:0 0 12px;}
+  .badge{margin-top:8px;padding:10px 14px;border:1px solid #00e5ff55;border-radius:8px;background:#0a1628;font-size:12px;max-width:600px;width:90%;box-sizing:border-box;text-align:left;line-height:1.6;}
+  .row{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;}
+  .ok{color:#34d399;} .bad{color:#fb7185;} .dim{color:#7dd3fc;opacity:.8;}
+  button{margin-top:10px;background:#0284c7;color:#fff;border:none;border-radius:6px;padding:8px 14px;font-family:monospace;font-size:12px;font-weight:bold;}
 </style>
 </head>
 <body>
-  <h1>VAL OS v3.4 LOCKED</h1>
-  <p>All native microkernel engines, static server :8001, overlay, notification brain, alarms, sensors &amp; file picker ready. Tap <b>&lt;/&gt;</b> at top-right to paste your VAL HTML and hit <b>APPLY</b>.</p>
+  <h1>VAL OS v3.4 — PREDIK-LAB</h1>
+  <p>Paper-observation mode only. Tap <b>&lt;/&gt;</b> at top-right to paste your custom VAL HTML and hit <b>APPLY</b>.</p>
   <div class="badge" id="st">Checking native bridge...</div>
+  <div class="badge" id="pk">
+    <div class="row"><span>FEED: <b id="pFeed" class="dim">INIT</b></span><span>PX: <b id="pPx">--</b></span><span>PHASE: <b id="pPhase">--</b></span></div>
+    <div class="row"><span>dCVD3: <b id="pCvd">--</b></span><span>BURST1.5s: <b id="pBurst">--</b></span><span>FLAG: <b id="pFlag">NONE</b></span></div>
+    <div class="row"><span>SIG: <b id="pSig">WAIT</b></span><span>W/L/S: <b id="pWls">0/0/0</b></span><span>DB: <b id="pDb">0s / 0r</b></span></div>
+    <div class="dim" id="pEvt">Waiting for live 4-venue stream...</div>
+    <button id="pToggle" onclick="toggleLab()">PAUSE FEED</button>
+  </div>
   <script>
+    var labEnabled = true;
+    function safeParse(s, fallback) {
+      try { return s ? JSON.parse(s) : fallback; } catch(e) { return fallback; }
+    }
+    function paintSnap(d) {
+      if (!d) return;
+      var pf = document.getElementById('pFeed');
+      pf.textContent = d.valid ? 'LIVE' : (d.invR || 'WAIT');
+      pf.className = d.valid ? 'ok' : 'bad';
+      document.getElementById('pPx').textContent = (d.px != null && d.px > 0) ? d.px : '--';
+      document.getElementById('pCvd').textContent = (d.dCvd3 != null) ? d.dCvd3 : '--';
+      document.getElementById('pBurst').textContent = (d.bb1500 || 0) + '/' + (d.sb1500 || 0);
+      var fl = [];
+      if (d.abs && d.abs !== 'NONE') fl.push(d.abs);
+      if (d.fake && d.fake !== 'NONE') fl.push(d.fake);
+      document.getElementById('pFlag').textContent = fl.length ? fl.join(',') : 'NONE';
+      if (d.pPhase && d.pPhase !== 'UNKNOWN') {
+        document.getElementById('pPhase').textContent = d.pPhase;
+      }
+    }
+    function refreshAll() {
+      try {
+        var s = safeParse(VAL.getSystemStats(), null);
+        if (s) {
+          document.getElementById('st').textContent =
+            'RAM Free: ' + s.freeRamMb + ' MB | Bat: ' + s.battery + '% (' + s.batteryTempC + 'C) | Service: ' + (s.coreService ? 'ON' : 'INIT');
+        }
+        var p = safeParse(VAL.predikGetStatus(), null);
+        if (!p) return;
+        labEnabled = !!p.labEnabled;
+        document.getElementById('pToggle').textContent = labEnabled ? 'PAUSE FEED' : 'START FEED';
+        if (p.snapshot) paintSnap(p.snapshot);
+        if (p.lab) {
+          document.getElementById('pPhase').textContent = p.lab.phase || '--';
+          document.getElementById('pSig').textContent = (p.lab.lastSignalDir || 'WAIT') + ' (' + (p.lab.lastSignalScore || 0) + ')';
+          if (p.lab.activeStats && p.lab.activeStats.overall) {
+            var o = p.lab.activeStats.overall;
+            document.getElementById('pWls').textContent = o.wins + '/' + o.losses + '/' + o.skips + ' (' + o.wrPct + '%)';
+          }
+          if (p.lab.lastRoundEvent) {
+            document.getElementById('pEvt').textContent = p.lab.lastRoundEvent;
+          }
+        }
+        if (p.recorder) {
+          document.getElementById('pDb').textContent = (p.recorder.snapshotsDb || 0) + 's / ' + (p.recorder.roundsDb || 0) + 'r';
+        }
+      } catch(e) {
+        document.getElementById('st').textContent = 'Bridge error: ' + e.message;
+      }
+    }
+    function toggleLab() {
+      try {
+        VAL.predikSetActive(!labEnabled);
+        setTimeout(refreshAll, 300);
+      } catch(e) {}
+    }
     try {
       VAL.notifyBootOk();
-      const s = JSON.parse(VAL.getSystemStats());
-      document.getElementById('st').textContent =
-        'RAM Free: ' + s.freeRamMb + ' MB | Bat: ' + s.battery + '% (' + s.batteryTempC + 'C) | Service: ' + (s.coreService ? 'ON' : 'INIT');
+      window.addEventListener('val:predik_snapshot', function(e) { paintSnap(e.detail); });
+      window.addEventListener('val:predik_round', function(e) {
+        if (e.detail && e.detail.type) {
+          document.getElementById('pEvt').textContent = e.detail.type + ' ' + (e.detail.dir || e.detail.actualDir || '');
+        }
+        refreshAll();
+      });
+      refreshAll();
+      setInterval(refreshAll, 2000);
     } catch(e) {
       document.getElementById('st').textContent = 'Bridge error: ' + e.message;
     }
@@ -138,6 +211,14 @@ class MainActivity : Activity() {
 
             VALNotificationService.onNotificationEvent = { ev, payload -> dispatchEvent(ev, payload) }
             VALAlarmReceiver.onAlarmFired = { payload -> dispatchEvent("val:alarm", payload) }
+            VALCoreService.onPredikSnapshot = { json ->
+                if (isActivityVisible) {
+                    dispatchEvent("val:predik_snapshot", json)
+                }
+            }
+            VALCoreService.onPredikRoundEvent = { json ->
+                dispatchEvent("val:predik_round", json)
+            }
 
             VALCoreService.onFreezeCallback = {
                 runCatching { brain.unloadModel() }
@@ -310,6 +391,16 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        isActivityVisible = true
+    }
+
+    override fun onStop() {
+        isActivityVisible = false
+        super.onStop()
+    }
+
     private fun installCrashLogger() {
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
@@ -412,6 +503,20 @@ class MainActivity : Activity() {
         s.loadWithOverviewMode = true
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureAgentWebSettings(s: WebSettings) {
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.databaseEnabled = true
+        s.allowFileAccess = false
+        s.allowContentAccess = false
+        s.mediaPlaybackRequiresUserGesture = false
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        s.cacheMode = WebSettings.LOAD_DEFAULT
+        s.useWideViewPort = true
+        s.loadWithOverviewMode = true
+    }
+
     // ==================== 5-SEC BOOT WATCHDOG ====================
     private fun startBootWatchdog() {
         cancelBootWatchdog()
@@ -462,7 +567,7 @@ class MainActivity : Activity() {
                 mainHandler.post {
                     val wv = agentTabs[id] ?: WebView(this).apply {
                         setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                        configureWebSettings(settings)
+                        configureAgentWebSettings(settings)
                         background = GradientDrawable().apply {
                             setColor(Color.parseColor("#0B1320"))
                             setStroke(3, Color.parseColor("#00E5FF"))
@@ -894,13 +999,16 @@ class MainActivity : Activity() {
     }
 
     private fun dispatchEvent(eventName: String, jsonPayload: String) {
-        val quoted = JSONObject.quote(jsonPayload)
-        evalJs("window.dispatchEvent(new CustomEvent('$eventName',{detail:JSON.parse($quoted)}));")
+        if (isDestroyed || isFinishing) return
+        val safeName = eventName.replace("'", "")
+        val payload = jsonPayload.ifBlank { "{}" }
+        val quoted = JSONObject.quote(payload)
+        evalJs("window.dispatchEvent(new CustomEvent('$safeName',{detail:JSON.parse($quoted)}));")
     }
 
     private fun evalJs(js: String) {
         runOnUiThread {
-            if (::webView.isInitialized) {
+            if (::webView.isInitialized && !isDestroyed && !isFinishing) {
                 webView.evaluateJavascript(js, null)
             }
         }
@@ -941,6 +1049,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        isActivityVisible = false
+        VALCoreService.onPredikSnapshot = null
+        VALCoreService.onPredikRoundEvent = null
         cancelBootWatchdog()
         runCatching { filePathCallback?.onReceiveValue(null); filePathCallback = null }
         runCatching { closeAllAgentTabs() }
