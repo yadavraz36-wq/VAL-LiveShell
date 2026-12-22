@@ -11,8 +11,9 @@ android {
         applicationId = "com.val.liveshell"
         minSdk = 29
         targetSdk = 34
-        versionCode = 3
-        versionName = "3.0-Microkernel"
+        val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+        versionCode = ciRun + 10
+        versionName = "3.4-predik-lab"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
